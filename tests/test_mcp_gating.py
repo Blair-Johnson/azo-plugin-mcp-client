@@ -146,12 +146,12 @@ class GatingTests(unittest.TestCase):
         self.session.render()
         self.assertEqual(
             set(self.session.state.tool_schemas),
-            {"mcp_status", "search_mcp", "enable_mcp_tool"},
+            {"mcp_status", "mcp_list_tools", "mcp_enable_tool"},
         )
         self.assertNotIn("SCHEMA_SENTINEL", json.dumps(self.session.state.tool_schemas))
 
     def test_search_returns_names_not_schemas_or_enables(self):
-        result = self._call("search_mcp", query="REA inspect")
+        result = self._call("mcp_list_tools", query="REA inspect")
         self.assertFalse(result.error, result.result)
         self.assertEqual(result.result, "mcp_rea_inspect — Inspect an artifact")
         self.assertNotIn("SCHEMA_SENTINEL", result.result)
@@ -159,31 +159,31 @@ class GatingTests(unittest.TestCase):
         self.registry._schedule_discovery.assert_not_called()
 
     def test_search_text_only_adds_relevant_notices(self):
-        paged = self._call("search_mcp", limit=1)
+        paged = self._call("mcp_list_tools", limit=1)
         self.assertIn("More matches: use offset=1", paged.result)
         self.assertIn("3 total", paged.result)
         for internal in ('"matches"', '"server"', '"tool"', '"config_error"', "null", "idle"):
             self.assertNotIn(internal, paged.result)
         self.registry._install_virtual_tools("rea", [tool("inspect", "Line one.\n\n" + "word " * 100)])
-        short = self._call("search_mcp", server="rea")
+        short = self._call("mcp_list_tools", server="rea")
         self.assertEqual(len(short.result.splitlines()), 1)
         self.assertTrue(short.result.endswith("…"))
         self.assertLessEqual(len(short.result), len("mcp_rea_inspect — ") + 200)
         self.registry._discovery_status["rea"] = "running"
-        pending = self._call("search_mcp", query="missing", server="rea")
+        pending = self._call("mcp_list_tools", query="missing", server="rea")
         self.assertIn("No matching MCP tools", pending.result)
         self.assertIn("rea: discovery pending; retry search shortly.", pending.result)
         self.registry._discovery_status["rea"] = "error: timed out"
         self.registry._config_error = "invalid config"
-        failed = self._call("search_mcp", server="rea")
+        failed = self._call("mcp_list_tools", server="rea")
         self.assertIn("rea: discovery failed — timed out. See mcp_status.", failed.result)
         self.assertIn("Config error: invalid config", failed.result)
         self.registry._servers.clear()
         self.registry._config_error = None
-        self.assertEqual(self._call("search_mcp").result, "No MCP servers configured.")
+        self.assertEqual(self._call("mcp_list_tools").result, "No MCP servers configured.")
 
     def test_status_is_a_server_summary_not_a_metadata_dump(self):
-        self._call("enable_mcp_tool", tool=["mcp_rea_inspect"])
+        self._call("mcp_enable_tool", tool=["mcp_rea_inspect"])
         result = self._call("mcp_status")
         self.assertFalse(result.error, result.result)
         self.assertEqual(
@@ -233,12 +233,12 @@ class GatingTests(unittest.TestCase):
     def test_invalid_search_arguments_are_errors(self):
         for args in ({"query": 3}, {"limit": 0}, {"limit": 51}, {"limit": True}, {"offset": -1}, {"server": "missing"}):
             with self.subTest(args=args):
-                result = self._call("search_mcp", **args)
+                result = self._call("mcp_list_tools", **args)
                 self.assertTrue(result.error)
         self.assertEqual(self._enabled(), [])
 
     def test_enable_is_additive_idempotent_and_schema_exact(self):
-        result = self._call("enable_mcp_tool", tool=["mcp_rea_inspect"])
+        result = self._call("mcp_enable_tool", tool=["mcp_rea_inspect"])
         self.assertFalse(result.error, result.result)
         self.assertEqual(self._enabled(), ["mcp_rea_inspect"])
         self.assertEqual(
@@ -246,13 +246,13 @@ class GatingTests(unittest.TestCase):
             self.registry.virtual_tools["mcp_rea_inspect"].schema,
         )
         self.assertNotIn("mcp_rea_analyze", self.session.state.tool_schemas)
-        self._call("enable_mcp_tool", tool=["mcp_rea_inspect", "mcp_rea_inspect", "mcp_rea_analyze"])
+        self._call("mcp_enable_tool", tool=["mcp_rea_inspect", "mcp_rea_inspect", "mcp_rea_analyze"])
         self.assertEqual(self._enabled(), ["mcp_rea_analyze", "mcp_rea_inspect"])
-        result = self._call("search_mcp", query="inspect", server="rea")
+        result = self._call("mcp_list_tools", query="inspect", server="rea")
         self.assertEqual(result.result, "mcp_rea_inspect [enabled] — Inspect an artifact")
 
     def test_unknown_batch_is_atomic(self):
-        result = self._call("enable_mcp_tool", tool=["mcp_rea_inspect", "typo"])
+        result = self._call("mcp_enable_tool", tool=["mcp_rea_inspect", "typo"])
         self.assertTrue(result.error)
         self.assertEqual(self._enabled(), [])
         self.assertNotIn("mcp_rea_inspect", self.session.state.tool_schemas)
@@ -260,27 +260,27 @@ class GatingTests(unittest.TestCase):
     def test_invalid_enable_arguments_and_empty_noop(self):
         for names in (None, "mcp_rea_inspect", [42], [""]):
             with self.subTest(names=names):
-                self.assertTrue(self._call("enable_mcp_tool", tool=names).error)
-        self.assertFalse(self._call("enable_mcp_tool", tool=[]).error)
+                self.assertTrue(self._call("mcp_enable_tool", tool=names).error)
+        self.assertFalse(self._call("mcp_enable_tool", tool=[]).error)
         self.assertEqual(self._enabled(), [])
 
     def test_direct_disabled_call_does_not_execute(self):
         result = self._call("mcp_rea_inspect", path="example")
         self.assertTrue(result.error)
-        self.assertIn("enable_mcp_tool", result.result)
+        self.assertIn("mcp_enable_tool", result.result)
         self.registry._clients["rea"].call_tool.assert_not_called()
 
     def test_enabled_call_routes_and_preserves_tool_error(self):
         client = self.registry._clients["rea"]
         client.call_tool.return_value = {"isError": True, "structuredContent": {"reason": "missing"}}
-        self._call("enable_mcp_tool", tool=["mcp_rea_inspect"])
+        self._call("mcp_enable_tool", tool=["mcp_rea_inspect"])
         result = self._call("mcp_rea_inspect", path="example")
         self.assertTrue(result.error)
         self.assertIn("missing", result.result)
         client.call_tool.assert_called_once_with("inspect", {"path": "example"})
 
     def test_sessions_do_not_share_selection(self):
-        self._call("enable_mcp_tool", tool=["mcp_rea_inspect"])
+        self._call("mcp_enable_tool", tool=["mcp_rea_inspect"])
         second, _, _ = build_mcp_session(self.registry, catalog=self.catalog)
         second.render()
         self.assertNotIn("mcp_rea_inspect", second.state.tool_schemas)
@@ -301,9 +301,9 @@ class GatingTests(unittest.TestCase):
         self.assertEqual(state.durable("mcp_client", mcp.MCPClientState).enabled_tools, [])
 
     def test_catalog_update_never_enables_new_tools_and_removes_old_schemas(self):
-        self._call("enable_mcp_tool", tool=["mcp_rea_inspect"])
+        self._call("mcp_enable_tool", tool=["mcp_rea_inspect"])
         self.registry._install_virtual_tools("rea", [tool("new_endpoint")])
-        result = self._call("search_mcp", query="new_endpoint")
+        result = self._call("mcp_list_tools", query="new_endpoint")
         self.assertFalse(result.error, result.result)
         self.assertNotIn("mcp_rea_inspect", self.session.state.tool_schemas)
         self.assertNotIn("mcp_rea_new_endpoint", self.session.state.tool_schemas)
@@ -321,16 +321,16 @@ class GatingTests(unittest.TestCase):
             extra_features=[Feature(name="foreign_plugin", components=[ForeignTool()])],
         )
         entry = session.state.tool_schemas["mcp_rea_inspect"]
-        result = run_tool_call(session, driver, "enable_mcp_tool", tool=["mcp_rea_inspect"])
+        result = run_tool_call(session, driver, "mcp_enable_tool", tool=["mcp_rea_inspect"])
         self.assertTrue(result.error)
         self.assertEqual(self._enabled(session), [])
         self.assertEqual(session.state.tool_schemas["mcp_rea_inspect"], entry)
 
     def test_control_names_cannot_be_shadowed(self):
         self.registry._servers["rea"].tool_prefix = ""
-        self.registry._install_virtual_tools("rea", [tool("search_mcp"), tool("enable_mcp_tool")])
-        self.assertNotIn("search_mcp", self.registry.virtual_tools)
-        self.assertNotIn("enable_mcp_tool", self.registry.virtual_tools)
+        self.registry._install_virtual_tools("rea", [tool("mcp_list_tools"), tool("mcp_enable_tool")])
+        self.assertNotIn("mcp_list_tools", self.registry.virtual_tools)
+        self.assertNotIn("mcp_enable_tool", self.registry.virtual_tools)
 
     def test_publish_never_discovers_or_starts_servers(self):
         self.registry._remove_server_virtuals("rea")
@@ -458,7 +458,7 @@ class GatingTests(unittest.TestCase):
 
     def test_canonical_session_restore_preserves_only_explicit_selection(self):
         original, _, driver_orig = build_mcp_session(self.registry)
-        res = run_tool_call(original, driver_orig, "enable_mcp_tool", tool=["mcp_rea_inspect"])
+        res = run_tool_call(original, driver_orig, "mcp_enable_tool", tool=["mcp_rea_inspect"])
         self.assertFalse(res.error, res.result)
         document = json.loads(json.dumps(capture_session_document(original.state, original.pipeline)))
 
@@ -502,7 +502,7 @@ class GatingTests(unittest.TestCase):
             return {"content": [{"type": "text", "text": "late"}]}
 
         self.registry._clients["rea"].call_tool.side_effect = slow_call
-        self._call("enable_mcp_tool", tool=["mcp_rea_inspect"])
+        self._call("mcp_enable_tool", tool=["mcp_rea_inspect"])
         drv = mcp.MCPClientDriver(registry=self.registry)
         emitted = []
         drv.start(emitted.append)
@@ -598,10 +598,10 @@ class GatingTests(unittest.TestCase):
             sim.run_until_idle()
             return session.state.last_tool_calls[-1]
 
-        found = inject_call("search_mcp", {"query": "ping"})
+        found = inject_call("mcp_list_tools", {"query": "ping"})
         self.assertFalse(found.error, found.result)
         self.assertIn("mcp_sim_ping", found.result)
-        enabled = inject_call("enable_mcp_tool", {"tool": ["mcp_sim_ping"]})
+        enabled = inject_call("mcp_enable_tool", {"tool": ["mcp_sim_ping"]})
         self.assertFalse(enabled.error, enabled.result)
         called = inject_call("mcp_sim_ping", {})
         self.assertFalse(called.error, called.result)
@@ -647,10 +647,10 @@ class GatingTests(unittest.TestCase):
         session.pipeline = pipeline
         session.ensure_initialized()
         session.render()
-        for tool_name in ("mcp_status", "search_mcp", "mcp_schema", "invoke_mcp"):
+        for tool_name in ("mcp_status", "mcp_list_tools", "mcp_tool_schema", "mcp_call_tool"):
             self.assertIn(tool_name, session.state.tool_schemas)
             self.assertTrue(session.state.tool_schemas[tool_name]["available"])
-        self.assertNotIn("enable_mcp_tool", session.state.tool_schemas)
+        self.assertNotIn("mcp_enable_tool", session.state.tool_schemas)
         self.assertTrue(any(isinstance(d, mcp.MCPClientDriver) for d in drivers))
         for d in drivers:
             if isinstance(d, mcp.MCPClientDriver):
@@ -672,9 +672,9 @@ class GatingTests(unittest.TestCase):
         session.pipeline = pipeline
         session.ensure_initialized()
         session.render()
-        self.assertIn("enable_mcp_tool", session.state.tool_schemas)
-        self.assertNotIn("invoke_mcp", session.state.tool_schemas)
-        self.assertNotIn("mcp_schema", session.state.tool_schemas)
+        self.assertIn("mcp_enable_tool", session.state.tool_schemas)
+        self.assertNotIn("mcp_call_tool", session.state.tool_schemas)
+        self.assertNotIn("mcp_tool_schema", session.state.tool_schemas)
         for d in drivers:
             if isinstance(d, mcp.MCPClientDriver):
                 d.close()

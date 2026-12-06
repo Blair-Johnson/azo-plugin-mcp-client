@@ -29,7 +29,7 @@ from agent_utils.storage.serialization import capture_session_document, restore_
 
 from test_mcp_gating import build_mcp_session, mcp, run_tool_call, tool
 
-PROXY_SURFACE = {"mcp_status", "search_mcp", "mcp_schema", "invoke_mcp"}
+PROXY_SURFACE = {"mcp_status", "mcp_list_tools", "mcp_tool_schema", "mcp_call_tool"}
 
 
 def strict_tool(name: str = "scan", *, extra_required: tuple[str, ...] = ()) -> dict:
@@ -103,7 +103,7 @@ class ProxySurfaceTests(unittest.TestCase):
         st = self._call("mcp_status")
         self.assertFalse(st.error, st.result)
         self.assertNotIn("enabled", st.result)
-        found = self._call("search_mcp", query="inspect")
+        found = self._call("mcp_list_tools", query="inspect")
         self.assertFalse(found.error, found.result)
         self.assertIn("mcp_rea_inspect", found.result)
         self.assertNotIn("[enabled]", found.result)
@@ -122,94 +122,94 @@ class ProxySurfaceTests(unittest.TestCase):
         self.registry._clients["rea"].call_tool.return_value = {"content": [{"type": "text", "text": "ok"}]}
         self.registry._clients["other_srv"].call_tool.return_value = {"content": [{"type": "text", "text": "ok2"}]}
 
-        res = self._call("invoke_mcp", tool="mcp_rea_inspect", args={"path": "/x"})
+        res = self._call("mcp_call_tool", tool="mcp_rea_inspect", args={"path": "/x"})
         self.assertFalse(res.error, res.result)
         self.assertIn("MCP TOOL RESULT: rea/inspect", res.result)
         self.registry._clients["rea"].call_tool.assert_called_once_with("inspect", {"path": "/x"})
 
         # Server name with uppercase/punctuation is normalized via _clean_token.
-        res2 = self._call("invoke_mcp", tool="inspect", server="Other Srv!", args={"path": "/y"})
+        res2 = self._call("mcp_call_tool", tool="inspect", server="Other Srv!", args={"path": "/y"})
         self.assertFalse(res2.error, res2.result)
         self.assertIn("MCP TOOL RESULT: other_srv/inspect", res2.result)
 
         # Ambiguous, wrong server, unknown, bad shapes.
-        amb = self._call("invoke_mcp", tool="inspect")
+        amb = self._call("mcp_call_tool", tool="inspect")
         self.assertTrue(amb.error)
         self.assertIn("ambiguous", amb.result)
-        wrong = self._call("invoke_mcp", tool="mcp_rea_inspect", server="Other Srv!")
+        wrong = self._call("mcp_call_tool", tool="mcp_rea_inspect", server="Other Srv!")
         self.assertTrue(wrong.error)
         self.assertIn("belongs to server 'rea'", wrong.result)
-        unk = self._call("invoke_mcp", tool="mcp_nope")
+        unk = self._call("mcp_call_tool", tool="mcp_nope")
         self.assertTrue(unk.error)
-        self.assertIn("search_mcp", unk.result)
-        ctrl = self._call("invoke_mcp", tool="search_mcp")
+        self.assertIn("mcp_list_tools", unk.result)
+        ctrl = self._call("mcp_call_tool", tool="mcp_list_tools")
         self.assertTrue(ctrl.error)
         self.assertIn("direct top-level tool", ctrl.result)
-        self.assertTrue(self._call("invoke_mcp", tool="").error)
-        self.assertTrue(self._call("invoke_mcp", tool="mcp_rea_inspect", args=["bad"]).error)
+        self.assertTrue(self._call("mcp_call_tool", tool="").error)
+        self.assertTrue(self._call("mcp_call_tool", tool="mcp_rea_inspect", args=["bad"]).error)
 
     def test_invoke_validation_dedup_compaction_forget_and_drift(self):
         # First invalid call diagnoses and dumps schema.
-        r1 = self._call("invoke_mcp", tool="mcp_strict_scan", args={"mode": "fast"})
+        r1 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={"mode": "fast"})
         self.assertTrue(r1.error)
         self.assertIn("target", r1.result)
         self.assertIn("SCHEMA_SENTINEL_TARGET", r1.result)
         idx1 = self._dumps()["mcp_strict_scan"]["entry"]
 
         # Second invalid call in same visible context suppresses schema.
-        r2 = self._call("invoke_mcp", tool="mcp_strict_scan", args={"mode": "fast"})
+        r2 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={"mode": "fast"})
         self.assertTrue(r2.error)
         self.assertNotIn("SCHEMA_SENTINEL_TARGET", r2.result)
         self.assertIn("already in the current context", r2.result)
 
         # Inactive/error handoff does not re-dump.
         self._install_handoff(source_end=idx1, tail_start=idx1 + 1, error="failed")
-        self.assertNotIn("SCHEMA_SENTINEL_TARGET", self._call("invoke_mcp", tool="mcp_strict_scan", args={}).result)
+        self.assertNotIn("SCHEMA_SENTINEL_TARGET", self._call("mcp_call_tool", tool="mcp_strict_scan", args={}).result)
         self._install_handoff(source_end=idx1, tail_start=idx1)  # source_end >= tail_start -> inactive
-        self.assertNotIn("SCHEMA_SENTINEL_TARGET", self._call("invoke_mcp", tool="mcp_strict_scan", args={}).result)
+        self.assertNotIn("SCHEMA_SENTINEL_TARGET", self._call("mcp_call_tool", tool="mcp_strict_scan", args={}).result)
 
         # Active compaction handoff removing dump triggers re-dump.
         self._install_handoff(source_end=idx1, tail_start=idx1 + 1)
-        r3 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        r3 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={})
         self.assertIn("SCHEMA_SENTINEL_TARGET", r3.result)
         idx2 = self._dumps()["mcp_strict_scan"]["entry"]
         self.assertGreater(idx2, idx1)
 
         # Marking that entry forgotten triggers re-dump even without new compaction.
         self.session.state.entries[idx2].forgotten = True
-        r4 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        r4 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={})
         self.assertIn("SCHEMA_SENTINEL_TARGET", r4.result)
 
         # Background schema drift invalidates hash and re-dumps updated schema.
         self.registry._install_virtual_tools("strict", [strict_tool(extra_required=("fmt",))])
         self.catalog.update(self.registry.virtual_tools)
-        r5 = self._call("invoke_mcp", tool="mcp_strict_scan", args={"target": "/bin/ls"})
+        r5 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={"target": "/bin/ls"})
         self.assertTrue(r5.error)
         self.assertIn("SCHEMA_SENTINEL_FMT", r5.result)
 
     def test_schema_dump_visibility_handles_undo_sparse_index_and_reuse(self):
-        r1 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        r1 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={})
         self.assertIn("SCHEMA_SENTINEL_TARGET", r1.result)
         idx = self._dumps()["mcp_strict_scan"]["entry"]
 
         # /undo truncating entries below the recorded index invalidates visibility.
         self.session.state.entries = self.session.state.entries[:idx]
-        r2 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        r2 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={})
         self.assertIn("SCHEMA_SENTINEL_TARGET", r2.result)
 
         # Reused index occupied by an unrelated user entry does not suppress dump.
         self.session.state.entries = [Entry(messages=[{"role": "user", "content": "hi"}], index=idx, step=1)]
         self._dumps()["mcp_strict_scan"]["entry"] = idx
-        r3 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        r3 = self._call("mcp_call_tool", tool="mcp_strict_scan", args={})
         self.assertIn("SCHEMA_SENTINEL_TARGET", r3.result)
 
         # Sparse / non-positional Entry.index is matched by Entry.index, not list pos.
         last_entry = self.session.state.entries[-1]
         last_entry.index = 99
         self._dumps()["mcp_strict_scan"]["entry"] = 99
-        self.assertNotIn("SCHEMA_SENTINEL_TARGET", self._call("invoke_mcp", tool="mcp_strict_scan", args={}).result)
+        self.assertNotIn("SCHEMA_SENTINEL_TARGET", self._call("mcp_call_tool", tool="mcp_strict_scan", args={}).result)
         last_entry.forgotten = True
-        self.assertIn("SCHEMA_SENTINEL_TARGET", self._call("invoke_mcp", tool="mcp_strict_scan", args={}).result)
+        self.assertIn("SCHEMA_SENTINEL_TARGET", self._call("mcp_call_tool", tool="mcp_strict_scan", args={}).result)
 
     def test_large_schema_dump_is_truncated_in_invoke_diagnose(self):
         huge = {
@@ -223,9 +223,9 @@ class ProxySurfaceTests(unittest.TestCase):
         }
         self.registry._install_virtual_tools("strict", [huge])
         self.catalog.update(self.registry.virtual_tools)
-        res = self._call("invoke_mcp", tool="mcp_strict_huge", args={})
+        res = self._call("mcp_call_tool", tool="mcp_strict_huge", args={})
         self.assertTrue(res.error)
-        self.assertIn("truncated; call mcp_schema for the full schema", res.result)
+        self.assertIn("truncated; call mcp_tool_schema for the full schema", res.result)
 
     def test_invoke_mcp_end_to_end_through_runtime(self):
         self.registry._clients["rea"].call_tool.return_value = {"content": [{"type": "text", "text": "rt-ok"}]}
@@ -237,7 +237,7 @@ class ProxySurfaceTests(unittest.TestCase):
                 "tool_calls": [{
                     "id": "tc_inv",
                     "type": "function",
-                    "function": {"name": "invoke_mcp", "arguments": json.dumps({"tool": "mcp_rea_inspect", "args": {"path": "/z"}})},
+                    "function": {"name": "mcp_call_tool", "arguments": json.dumps({"tool": "mcp_rea_inspect", "args": {"path": "/z"}})},
                 }],
             }))
             self.assertTrue(rt.step_once(timeout=1.0))
@@ -247,19 +247,19 @@ class ProxySurfaceTests(unittest.TestCase):
             self.assertIn("rt-ok", tc.result)
 
     def test_mcp_schema_strips_dedups_and_shares_budget(self):
-        res = self._call("mcp_schema", tools=[" mcp_strict_scan ", "mcp_strict_scan", "mcp_nope"])
+        res = self._call("mcp_tool_schema", tools=[" mcp_strict_scan ", "mcp_strict_scan", "mcp_nope"])
         self.assertFalse(res.error, res.result)
         self.assertEqual(res.result.count("strict/scan"), 1)
         self.assertIn("Unknown MCP tool(s): mcp_nope", res.result)
         self.assertEqual(set(self._dumps()), {"mcp_strict_scan"})
-        # invoke_mcp now suppresses schema dump.
-        inv = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        # mcp_call_tool now suppresses schema dump.
+        inv = self._call("mcp_call_tool", tool="mcp_strict_scan", args={})
         self.assertTrue(inv.error)
         self.assertNotIn("SCHEMA_SENTINEL_TARGET", inv.result)
         # All-unknown or bad shape -> error.
-        self.assertTrue(self._call("mcp_schema", tools=["mcp_nope"]).error)
-        self.assertTrue(self._call("mcp_schema", tools=[]).error)
-        self.assertTrue(self._call("mcp_schema", tools="mcp_strict_scan").error)
+        self.assertTrue(self._call("mcp_tool_schema", tools=["mcp_nope"]).error)
+        self.assertTrue(self._call("mcp_tool_schema", tools=[]).error)
+        self.assertTrue(self._call("mcp_tool_schema", tools="mcp_strict_scan").error)
 
     def test_validate_tool_args_spec_and_hostile_schemas(self):
         # Open schema allows extras; closed schema rejects extras unless matched by patternProperties.
@@ -293,7 +293,7 @@ class ProxySurfaceTests(unittest.TestCase):
         self.driver.execute = Mock(
             return_value=mcp.MCPCallResult(text="backend failed", is_error=True, catalog=self.registry.virtual_tools)
         )
-        res = self._call("invoke_mcp", tool="mcp_rea_inspect", args={"path": "/x"})
+        res = self._call("mcp_call_tool", tool="mcp_rea_inspect", args={"path": "/x"})
         self.assertTrue(res.error)
         self.assertIn("backend failed", res.result)
 
@@ -304,7 +304,7 @@ class ProxyDurabilityAndDstTests(unittest.TestCase):
         self.addCleanup(self.registry.close_all)
 
     def test_schema_dumps_roundtrip_and_v1_migration(self):
-        run_tool_call(self.session, self.driver, "invoke_mcp", tool="mcp_strict_scan", args={})
+        run_tool_call(self.session, self.driver, "mcp_call_tool", tool="mcp_strict_scan", args={})
         dumps_before = dict(self.session.state.durable("mcp_client", mcp.MCPClientState).schema_dumps)
         doc = json.loads(json.dumps(capture_session_document(self.session.state, self.session.pipeline)))
         restored, _, _ = build_mcp_session(catalog=mcp.MCPCatalog(), schema_mode="proxy")
@@ -340,10 +340,10 @@ class ProxyDurabilityAndDstTests(unittest.TestCase):
             mcp.mcp_client_feature(include_driver=False, schema_mode="bogus")
 
         rng = random.Random(7)
-        self.assertIsInstance(mcp.fuzz_tool_args("invoke_mcp", rng, self.session.state), dict)
-        self.assertIsInstance(mcp.fuzz_tool_args("mcp_schema", rng, self.session.state), dict)
+        self.assertIsInstance(mcp.fuzz_tool_args("mcp_call_tool", rng, self.session.state), dict)
+        self.assertIsInstance(mcp.fuzz_tool_args("mcp_tool_schema", rng, self.session.state), dict)
 
-        run_tool_call(self.session, self.driver, "invoke_mcp", tool="mcp_strict_scan", args={})
+        run_tool_call(self.session, self.driver, "mcp_call_tool", tool="mcp_strict_scan", args={})
         mcp.check_invariants(self.session)
         # Proxy mode invariant rejects leaked owned endpoints.
         self.session.state.tool_schemas["mcp_rea_inspect"] = {
@@ -414,7 +414,7 @@ class MCPAttachmentTests(unittest.TestCase):
             ]
         }
 
-        res = run_tool_call(session, driver, "invoke_mcp", tool="mcp_chrome_take_screenshot", args={})
+        res = run_tool_call(session, driver, "mcp_call_tool", tool="mcp_chrome_take_screenshot", args={})
         self.assertFalse(res.error, res.result)
         self.assertIn("[attached image (image/png,", res.result)
         self.assertNotIn("chrome_take_screenshot", res.result.split("\n", 1)[1])
@@ -444,7 +444,7 @@ class MCPAttachmentTests(unittest.TestCase):
             extra_features=[attachments_feature(cfg)],
         )
         session.state.active_model = "vision-local"
-        run_tool_call(session, driver, "enable_mcp_tool", tool=["mcp_chrome_take_screenshot"])
+        run_tool_call(session, driver, "mcp_enable_tool", tool=["mcp_chrome_take_screenshot"])
         self.registry._clients["chrome"].call_tool.return_value = {
             "content": [
                 {
@@ -489,7 +489,7 @@ class MCPAttachmentTests(unittest.TestCase):
                 {"type": "resource", "resource": {"uri": "file:///clip.mp4", "mimeType": "video/mp4", "blob": mp4_b64}},
             ]
         }
-        res = run_tool_call(session, driver, "invoke_mcp", tool="mcp_chrome_take_screenshot", args={})
+        res = run_tool_call(session, driver, "mcp_call_tool", tool="mcp_chrome_take_screenshot", args={})
         self.assertFalse(res.error, res.result)
         self.assertIn("[attached audio (audio/wav,", res.result)
         self.assertIn("attached resource: clip.mp4 (video/mp4", res.result)
@@ -695,10 +695,10 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
     def test_cold_start_all_bundled_tools_complete_synchronously_within_deadline(self):
         cases = [
             ("proxy", "mcp_status", {}, "chrome: connected"),
-            ("proxy", "search_mcp", {"query": "screenshot"}, "mcp_chrome_take_screenshot"),
-            ("proxy", "mcp_schema", {"tools": ["mcp_strict_scan"]}, "SCHEMA_SENTINEL_TARGET"),
-            ("proxy", "invoke_mcp", {"tool": "mcp_chrome_take_screenshot", "args": {}}, "MCP TOOL RESULT:"),
-            ("native", "enable_mcp_tool", {"tool": ["mcp_chrome_take_screenshot"]}, '"enabled_count": 1'),
+            ("proxy", "mcp_list_tools", {"query": "screenshot"}, "mcp_chrome_take_screenshot"),
+            ("proxy", "mcp_tool_schema", {"tools": ["mcp_strict_scan"]}, "SCHEMA_SENTINEL_TARGET"),
+            ("proxy", "mcp_call_tool", {"tool": "mcp_chrome_take_screenshot", "args": {}}, "MCP TOOL RESULT:"),
+            ("native", "mcp_enable_tool", {"tool": ["mcp_chrome_take_screenshot"]}, '"enabled_count": 1'),
         ]
         for mode, tool_name, args, expected in cases:
             with self.subTest(mode=mode, tool=tool_name):
@@ -718,10 +718,10 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
     def test_slow_init_detaches_and_auto_notifies_for_all_bundled_tools(self):
         cases = [
             ("proxy", "mcp_status", {}, "chrome: connected"),
-            ("proxy", "search_mcp", {"query": "screenshot"}, "mcp_chrome_take_screenshot"),
-            ("proxy", "mcp_schema", {"tools": ["mcp_strict_scan"]}, "SCHEMA_SENTINEL_TARGET"),
-            ("proxy", "invoke_mcp", {"tool": "mcp_strict_scan", "args": {"target": "/bin/ls"}}, "MCP TOOL RESULT: mcp_strict_scan"),
-            ("native", "enable_mcp_tool", {"tool": ["mcp_chrome_take_screenshot"]}, '"enabled_count": 1'),
+            ("proxy", "mcp_list_tools", {"query": "screenshot"}, "mcp_chrome_take_screenshot"),
+            ("proxy", "mcp_tool_schema", {"tools": ["mcp_strict_scan"]}, "SCHEMA_SENTINEL_TARGET"),
+            ("proxy", "mcp_call_tool", {"tool": "mcp_strict_scan", "args": {"target": "/bin/ls"}}, "MCP TOOL RESULT: mcp_strict_scan"),
+            ("native", "mcp_enable_tool", {"tool": ["mcp_chrome_take_screenshot"]}, '"enabled_count": 1'),
         ]
         for mode, tool_name, args, expected in cases:
             with self.subTest(mode=mode, tool=tool_name):
@@ -742,7 +742,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
                 text = interrupt_entries[0].messages[0]["content"]
                 self.assertIn("[MCP background result: mcp_1 |", text)
                 self.assertIn(expected, text)
-                if mode == "native" and tool_name == "enable_mcp_tool":
+                if mode == "native" and tool_name == "mcp_enable_tool":
                     self.assertIn("mcp_chrome_take_screenshot", session.state.tool_schemas)
 
     def test_slow_init_invoke_mcp_validation_error_interrupts_without_dispatching_call(self):
@@ -750,7 +750,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
         session, _ = self._make_sim_session(schema_mode="proxy", batch_deadline_s=0.5)
         sim = SimulationRuntime(session)
         sim.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=1.2, exec_delay=0.1, seen=seen))
-        sim.inject(self._assistant_call("invoke_mcp", {"tool": "mcp_strict_scan", "args": {"mode": "fast"}}))
+        sim.inject(self._assistant_call("mcp_call_tool", {"tool": "mcp_strict_scan", "args": {"mode": "fast"}}))
         sim.run_until_idle()
 
         self.assertEqual(seen, ["MCPInitRequest"])
@@ -763,7 +763,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
     def test_slow_exec_detaches_and_attaches_media_to_interrupt_entry_proxy_and_native(self):
         png_att = mcp.MCPAttachment(media_type="image/png", data=self.png, filename="chrome_take_screenshot.png")
         for mode, tool_name, args in (
-            ("proxy", "invoke_mcp", {"tool": "mcp_chrome_take_screenshot", "args": {}}),
+            ("proxy", "mcp_call_tool", {"tool": "mcp_chrome_take_screenshot", "args": {}}),
             ("native", "mcp_chrome_take_screenshot", {}),
         ):
             with self.subTest(mode=mode):
@@ -820,7 +820,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
             tag="tool",
         )
         rt.detached_ops[op_bg] = {
-            "tool": "invoke_mcp",
+            "tool": "mcp_call_tool",
             "args": {"tool": "mcp_chrome_take_screenshot"},
             "virtual_name": "mcp_chrome_take_screenshot",
             "phase": "exec",
@@ -851,11 +851,11 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
         session.state.entries.append(Entry(messages=[{"role": "assistant", "content": "waiting"}], index=0, step=1))
         rt = mcp._mcp_runtime(session.state, mcp.MCPCatalog())
         op_fail = session.state.io.submit(mcp.MCPSearchRequest(query="x"), tag="tool")
-        rt.detached_ops[op_fail] = {"tool": "search_mcp", "args": {"query": "x"}, "phase": "init", "schema_mode": "proxy"}
+        rt.detached_ops[op_fail] = {"tool": "mcp_list_tools", "args": {"query": "x"}, "phase": "init", "schema_mode": "proxy"}
         session.step(IoFailed(op_id=op_fail, error=RuntimeError("boom")))
         interrupt_entries = [e for e in session.state.entries if e.system_generated and e.role == "user"]
         self.assertEqual(len(interrupt_entries), 1)
-        self.assertIn("[MCP background error: search_mcp(query='x')]", interrupt_entries[0].messages[0]["content"])
+        self.assertIn("[MCP background error: mcp_list_tools(query='x')]", interrupt_entries[0].messages[0]["content"])
         self.assertIn("boom", interrupt_entries[0].messages[0]["content"])
 
         # Shutdown suppresses spurious interrupted notifications.
@@ -873,14 +873,14 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
             '{"slept_ms":10002}\n'
             "```"
         )
-        formatted = mcp._format_mcp_interrupt("mcp_1 | invoke_mcp(mcp_chrome_devtools_evaluate_script)", raw)
+        formatted = mcp._format_mcp_interrupt("mcp_1 | mcp_call_tool(mcp_chrome_devtools_evaluate_script)", raw)
         self.assertIn('Script ran on page and returned:\n\n```json\n{"slept_ms":10002}\n```', formatted)
         # Already-spaced fences do not gain duplicate blank lines.
         spaced = "Intro:\n\n```json\n{}\n```"
         self.assertEqual(mcp._ensure_blank_line_before_fences(spaced), spaced)
         # Fence-first body gets a blank line after the [MCP background result: ...] tag.
-        fence_first = mcp._format_mcp_interrupt("mcp_1 | invoke_mcp(foo)", '```json\n{"a":1}\n```')
-        self.assertTrue(fence_first.startswith('[MCP background result: mcp_1 | invoke_mcp(foo)]\n\n```json\n'))
+        fence_first = mcp._format_mcp_interrupt("mcp_1 | mcp_call_tool(foo)", '```json\n{"a":1}\n```')
+        self.assertTrue(fence_first.startswith('[MCP background result: mcp_1 | mcp_call_tool(foo)]\n\n```json\n'))
         # Inline triple-backtick spans and 4-space/tab indented lines do not invert fence parity.
         inline_then_fence = "```inline```\nNext:\n```json\n{}\n```"
         self.assertEqual(
@@ -895,13 +895,13 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
 
     def test_partial_init_race_and_prepopulated_exec_detach_phase(self):
         # 1) Fast server already populated catalog via MCPCatalogUpdated while rt.initialized is False;
-        #    calling invoke_mcp / mcp_schema for a slow-server tool still triggers MCPInitRequest.
+        #    calling mcp_call_tool / mcp_tool_schema for a slow-server tool still triggers MCPInitRequest.
         partial = {"mcp_chrome_take_screenshot": self.shot_vtool}
         session, _ = self._make_sim_session(schema_mode="proxy", batch_deadline_s=1.5, catalog_tools=partial)
         seen: list[str] = []
         sim = SimulationRuntime(session)
         sim.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=0.05, exec_delay=0.05, seen=seen))
-        sim.inject(self._assistant_call("invoke_mcp", {"tool": "mcp_strict_scan", "args": {"target": "/a"}}))
+        sim.inject(self._assistant_call("mcp_call_tool", {"tool": "mcp_strict_scan", "args": {"target": "/a"}}))
         sim.run_until_idle()
         tc = session.state.last_tool_calls[-1]
         self.assertFalse(tc.error, tc.result)
@@ -915,7 +915,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
         )
         sim2 = SimulationRuntime(session2)
         sim2.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=0.05, exec_delay=1.2))
-        sim2.inject(self._assistant_call("invoke_mcp", {"tool": "scan", "server": "strict", "args": {"target": "/b"}}))
+        sim2.inject(self._assistant_call("mcp_call_tool", {"tool": "scan", "server": "strict", "args": {"target": "/b"}}))
         sim2.run_until_idle()
         tc2 = session2.state.last_tool_calls[-1]
         self.assertFalse(tc2.error, tc2.result)
@@ -923,7 +923,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
         self.assertNotIn("initializing", tc2.result.lower())
         interrupt_entries = [e for e in session2.state.entries if e.system_generated and e.role == "user"]
         self.assertEqual(len(interrupt_entries), 1)
-        self.assertIn("[MCP background result: mcp_1 | invoke_mcp(mcp_strict_scan)]", interrupt_entries[0].messages[0]["content"])
+        self.assertIn("[MCP background result: mcp_1 | mcp_call_tool(mcp_strict_scan)]", interrupt_entries[0].messages[0]["content"])
 
     def test_multiple_detached_ops_correlate_distinct_invocation_ids(self):
         session, _ = self._make_sim_session(
@@ -939,12 +939,12 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
                 {
                     "id": "tc_a",
                     "type": "function",
-                    "function": {"name": "invoke_mcp", "arguments": json.dumps({"tool": "mcp_strict_scan", "args": {"target": "/a"}})},
+                    "function": {"name": "mcp_call_tool", "arguments": json.dumps({"tool": "mcp_strict_scan", "args": {"target": "/a"}})},
                 },
                 {
                     "id": "tc_b",
                     "type": "function",
-                    "function": {"name": "invoke_mcp", "arguments": json.dumps({"tool": "mcp_chrome_take_screenshot", "args": {}})},
+                    "function": {"name": "mcp_call_tool", "arguments": json.dumps({"tool": "mcp_chrome_take_screenshot", "args": {}})},
                 },
             ],
         }))
@@ -957,8 +957,8 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
             [e.messages[0]["content"] for e in session.state.entries if e.system_generated and e.role == "user"]
             + list(session.state.pending_interrupts)
         )
-        self.assertIn("mcp_1 | invoke_mcp(mcp_strict_scan)", all_interrupt_text)
-        self.assertIn("mcp_2 | invoke_mcp(mcp_chrome_take_screenshot)", all_interrupt_text)
+        self.assertIn("mcp_1 | mcp_call_tool(mcp_strict_scan)", all_interrupt_text)
+        self.assertIn("mcp_2 | mcp_call_tool(mcp_chrome_take_screenshot)", all_interrupt_text)
 
     def test_shutdown_suppresses_detached_completion_followup_io_and_attachments(self):
         png_att = mcp.MCPAttachment(media_type="image/png", data=self.png)
@@ -969,7 +969,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
         rt = mcp._mcp_runtime(session.state, mcp.MCPCatalog())
         op_init = session.state.io.submit(mcp.MCPInitRequest(), tag="tool")
         rt.detached_ops[op_init] = {
-            "tool": "invoke_mcp",
+            "tool": "mcp_call_tool",
             "args": {"tool": "mcp_strict_scan", "args": {"target": "/x"}},
             "phase": "init",
             "schema_mode": "proxy",
@@ -983,7 +983,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
             mcp.MCPCallToolRequest(virtual_name="mcp_chrome_take_screenshot", arguments={}), tag="tool"
         )
         rt.detached_ops[op_call] = {
-            "tool": "invoke_mcp",
+            "tool": "mcp_call_tool",
             "args": {"tool": "mcp_chrome_take_screenshot"},
             "phase": "exec",
             "schema_mode": "proxy",
@@ -1011,7 +1011,7 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
             mcp.MCPCallToolRequest(virtual_name="mcp_chrome_take_screenshot", arguments={}), tag="tool"
         )
         rt.detached_ops[op_call] = {
-            "tool": "invoke_mcp",
+            "tool": "mcp_call_tool",
             "args": {"tool": "mcp_chrome_take_screenshot"},
             "virtual_name": "mcp_chrome_take_screenshot",
             "phase": "exec",

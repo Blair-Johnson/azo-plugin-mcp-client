@@ -1,19 +1,19 @@
 """Userspace MCP client addon for agent-zoo (Sans-I/O event-driven architecture).
 
 This plugin discovers MCP tools into a searchable catalog via deferred
-background polling (started once an MCP tool is used, with ``search_mcp`` as a
+background polling (started once an MCP tool is used, with ``mcp_list_tools`` as a
 bounded lazy fallback). By default it exposes
-a frozen proxy tool surface (``mcp_status``, ``search_mcp``, ``mcp_schema``,
-``invoke_mcp``) that never mutates ``state.tool_schemas`` mid-session, keeping
+a frozen proxy tool surface (``mcp_status``, ``mcp_list_tools``, ``mcp_tool_schema``,
+``mcp_call_tool``) that never mutates ``state.tool_schemas`` mid-session, keeping
 provider prompt-cache prefixes stable. Setting ``"schema_mode": "native"`` in
-the MCP config restores explicit ``enable_mcp_tool`` schema publication.
+the MCP config restores explicit ``mcp_enable_tool`` schema publication.
 
 Architecture:
 - Pure Sans-I/O pipeline layer:
   * Typed ``MCP*Request`` IO requests (subclasses of ``IoRequest``) and
     ``MCPCatalogUpdated`` event (subclass of ``Event``).
-  * Management ``Tool`` subclasses (``mcp_status``, ``search_mcp``, plus
-    ``mcp_schema``/``invoke_mcp`` in proxy mode or ``enable_mcp_tool`` in
+  * Management ``Tool`` subclasses (``mcp_status``, ``mcp_list_tools``, plus
+    ``mcp_tool_schema``/``mcp_call_tool`` in proxy mode or ``mcp_enable_tool`` in
     native mode) that yield ``MCP*Request``s or mutate session state purely
     without performing OS/network/subprocess IO.
   * ``MCPVirtualToolRouter`` component (native mode only, ordered after
@@ -125,10 +125,10 @@ _MAX_DUMP_SCHEMA_CHARS = 20_000
 _MAX_FUNCTION_NAME = 64
 _RESERVED_CONTROL_NAMES = frozenset({
     "mcp_status",
-    "search_mcp",
-    "enable_mcp_tool",
-    "mcp_schema",
-    "invoke_mcp",
+    "mcp_list_tools",
+    "mcp_enable_tool",
+    "mcp_tool_schema",
+    "mcp_call_tool",
     "mcp_virtual_tool_router",
 })
 
@@ -1744,7 +1744,7 @@ class MCPClientRegistry:
                 return "ERROR: MCP client registry is closed.", ()
             mapping = self._virtual_tools.get(virtual_name)
             if mapping is None:
-                return f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run search_mcp and mcp_status.", ()
+                return f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run mcp_list_tools and mcp_status.", ()
             cfg = self._servers.get(mapping.server_name)
             if cfg is None or not cfg.enabled:
                 return f"ERROR: MCP server {mapping.server_name!r} is no longer configured or enabled.", ()
@@ -2151,7 +2151,7 @@ class MCPClientState:
 
     enabled_tools: list[str] = field(default_factory=list)
     # virtual_name -> {"entry": int, "hash": str} of the latest schema dump so
-    # invoke_mcp validation errors re-dump only after compaction/forget or drift.
+    # mcp_call_tool validation errors re-dump only after compaction/forget or drift.
     schema_dumps: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -2383,7 +2383,8 @@ def _schema_dump_visible(state: State, entry_index: int) -> bool:
         return False
     tool_calls = getattr(matched, "tool_calls", None) or ()
     if not any(
-        getattr(tc, "name", None) in {"mcp_schema", "invoke_mcp"} and getattr(tc, "result", None) is not None
+        getattr(tc, "name", None) in {"mcp_tool_schema", "mcp_call_tool", "mcp_schema", "invoke_mcp"}
+        and getattr(tc, "result", None) is not None
         for tc in tool_calls
     ):
         return False
@@ -2528,11 +2529,11 @@ def _validate_tool_args(parameters: Any, args: Any) -> list[str]:
 def _resolve_invoke_target(
     catalog: MCPCatalog, tool: str, server: str | None
 ) -> tuple[MCPVirtualTool | None, str]:
-    """Resolve an ``invoke_mcp`` target by exact virtual name or bare tool name + optional server."""
+    """Resolve an ``mcp_call_tool`` target by exact virtual name or bare tool name + optional server."""
     if tool in _RESERVED_CONTROL_NAMES:
         return None, (
             f"ERROR: {tool!r} is a direct top-level tool, not an MCP server endpoint. "
-            f"Call {tool}(...) directly instead of passing it to invoke_mcp."
+            f"Call {tool}(...) directly instead of passing it to mcp_call_tool."
         )
     vtools = catalog.virtual_tools
     server_key = _clean_token(server) if server is not None else None
@@ -2547,15 +2548,15 @@ def _resolve_invoke_target(
             return matches[0], ""
         if len(matches) > 1:
             names = ", ".join(sorted(v.virtual_name for v in matches))
-            return None, f"ERROR: server {server!r} has multiple tools named {tool!r}: {names}. Use an exact name from search_mcp."
-        return None, f"ERROR: server {server!r} has no tool named {tool!r}. Use search_mcp to find exact names."
+            return None, f"ERROR: server {server!r} has multiple tools named {tool!r}: {names}. Use an exact name from mcp_list_tools."
+        return None, f"ERROR: server {server!r} has no tool named {tool!r}. Use mcp_list_tools to find exact names."
     matches = [v for v in vtools.values() if v.tool_name == tool]
     if len(matches) == 1:
         return matches[0], ""
     if len(matches) > 1:
         names = ", ".join(sorted(v.virtual_name for v in matches))
-        return None, f"ERROR: tool {tool!r} is ambiguous across servers: {names}. Pass 'server' or use an exact name from search_mcp."
-    return None, f"ERROR: unknown MCP tool {tool!r}. Call search_mcp to discover endpoints, then pass the exact name to invoke_mcp."
+        return None, f"ERROR: tool {tool!r} is ambiguous across servers: {names}. Pass 'server' or use an exact name from mcp_list_tools."
+    return None, f"ERROR: unknown MCP tool {tool!r}. Call mcp_list_tools to discover endpoints, then pass the exact name to mcp_call_tool."
 
 
 def _sync_mcp_surface(state: State, catalog: MCPCatalog, schema_mode: str) -> None:
@@ -2570,7 +2571,7 @@ def _execute_enable_mcp(state: State, catalog: MCPCatalog, tool: list[str]) -> t
     unknown = sorted(set(tool) - vtools.keys())
     if unknown:
         return (
-            f"ERROR: Unknown MCP endpoint(s): {', '.join(unknown)}. Run search_mcp first. Nothing enabled.",
+            f"ERROR: Unknown MCP endpoint(s): {', '.join(unknown)}. Run mcp_list_tools first. Nothing enabled.",
             True,
         )
     for name in tool:
@@ -2600,10 +2601,10 @@ def _execute_mcp_schema(
     if not blocks:
         return (
             f"ERROR: Unknown MCP tool(s): {', '.join(missing)}. "
-            "Use search_mcp to discover endpoints, then pass the exact names to mcp_schema."
+            "Use mcp_list_tools to discover endpoints, then pass the exact names to mcp_tool_schema."
         )
     if missing:
-        blocks.append(f"Unknown MCP tool(s): {', '.join(missing)}. Use search_mcp to find exact names.")
+        blocks.append(f"Unknown MCP tool(s): {', '.join(missing)}. Use mcp_list_tools to find exact names.")
     return "\n\n".join(blocks)
 
 
@@ -2615,17 +2616,17 @@ def _diagnose_invoke(
     *,
     record_dump: bool = True,
 ) -> str:
-    lines = [f"ERROR: invoke_mcp arguments for {vtool.server_name}/{vtool.tool_name} do not match the tool schema:"]
+    lines = [f"ERROR: mcp_call_tool arguments for {vtool.server_name}/{vtool.tool_name} do not match the tool schema:"]
     lines.extend(f"- {issue}" for issue in issues)
     if _schema_dump_shown(state, vtool.virtual_name, params):
         lines.append(
             f"The schema for {vtool.virtual_name!r} is already in the current context; "
-            "review it above or call mcp_schema to re-read it."
+            "review it above or call mcp_tool_schema to re-read it."
         )
         return "\n".join(lines)
     dumped = _safe_json_dump(params)
     if len(dumped) > _MAX_DUMP_SCHEMA_CHARS:
-        dumped = dumped[:_MAX_DUMP_SCHEMA_CHARS].rstrip() + "\n... [truncated; call mcp_schema for the full schema]"
+        dumped = dumped[:_MAX_DUMP_SCHEMA_CHARS].rstrip() + "\n... [truncated; call mcp_tool_schema for the full schema]"
     lines.append(f"Schema for {vtool.virtual_name!r}:\n{dumped}")
     if record_dump:
         _record_schema_dump(state, vtool.virtual_name, params)
@@ -2642,11 +2643,11 @@ def _format_mcp_detach_message(
     tool_name: str, args: dict[str, Any], *, phase: str, invocation_id: str
 ) -> str:
     if phase == "init":
-        if tool_name == "invoke_mcp" and isinstance(args.get("tool"), str) and args["tool"].strip():
+        if tool_name == "mcp_call_tool" and isinstance(args.get("tool"), str) and args["tool"].strip():
             target = args["tool"].strip()
             return (
                 f"MCP servers are still initializing (invocation {invocation_id}, exceeded tool deadline). "
-                f"Your invoke_mcp({target!r}) call is queued and will execute automatically once initialization "
+                f"Your mcp_call_tool({target!r}) call is queued and will execute automatically once initialization "
                 "completes; you will be notified via an interrupt with the result."
             )
         return (
@@ -2654,7 +2655,7 @@ def _format_mcp_detach_message(
             f"Your {tool_name} request is running in the background and you will be notified automatically "
             "via an interrupt once initialization completes and the result is ready."
         )
-    if tool_name == "invoke_mcp" and isinstance(args.get("tool"), str) and args["tool"].strip():
+    if tool_name == "mcp_call_tool" and isinstance(args.get("tool"), str) and args["tool"].strip():
         target = args["tool"].strip()
         return (
             f"MCP tool {target!r} is still running in the background (invocation {invocation_id}, exceeded tool deadline). "
@@ -2675,22 +2676,22 @@ def _format_mcp_interrupt_header(meta: dict[str, Any]) -> str:
     tool_name = str(meta.get("tool") or "mcp")
     args = meta.get("args") if isinstance(meta.get("args"), dict) else {}
     label = tool_name
-    if tool_name == "invoke_mcp":
+    if tool_name == "mcp_call_tool":
         target = meta.get("virtual_name") or args.get("tool")
         if target:
-            label = f"invoke_mcp({target})"
-    elif tool_name == "search_mcp":
+            label = f"mcp_call_tool({target})"
+    elif tool_name == "mcp_list_tools":
         parts = []
         if args.get("query"):
             parts.append(f"query={args['query']!r}")
         if args.get("server"):
             parts.append(f"server={args['server']!r}")
         if parts:
-            label = f"search_mcp({', '.join(parts)})"
-    elif tool_name == "mcp_schema" and isinstance(args.get("tools"), list) and args["tools"]:
-        label = f"mcp_schema({', '.join(str(t) for t in args['tools'][:4])})"
-    elif tool_name == "enable_mcp_tool" and isinstance(args.get("tool"), list) and args["tool"]:
-        label = f"enable_mcp_tool({', '.join(str(t) for t in args['tool'][:4])})"
+            label = f"mcp_list_tools({', '.join(parts)})"
+    elif tool_name == "mcp_tool_schema" and isinstance(args.get("tools"), list) and args["tools"]:
+        label = f"mcp_tool_schema({', '.join(str(t) for t in args['tools'][:4])})"
+    elif tool_name == "mcp_enable_tool" and isinstance(args.get("tool"), list) and args["tool"]:
+        label = f"mcp_enable_tool({', '.join(str(t) for t in args['tool'][:4])})"
     inv_id = str(meta.get("invocation_id") or "").strip()
     return f"{inv_id} | {label}" if inv_id else label
 
@@ -2822,11 +2823,11 @@ class MCPStatusTool(_MCPBaseTool):
     name = "mcp_status"
     _description_proxy = (
         "Summarize MCP server availability, protocol, discovered tool counts, "
-        "and actionable errors. Use search_mcp to find endpoint names."
+        "and actionable errors. Use mcp_list_tools to find endpoint names."
     )
     description = (
         "Summarize MCP server availability, protocol, discovered/enabled tool counts, "
-        "and actionable errors. Use search_mcp to find endpoint names."
+        "and actionable errors. Use mcp_list_tools to find endpoint names."
     )
     schema = {
         "type": "function",
@@ -2851,20 +2852,20 @@ class MCPStatusTool(_MCPBaseTool):
 class SearchMCPTool(_MCPBaseTool):
     """Search configured MCP endpoints by names/descriptions without loading schemas."""
 
-    name = "search_mcp"
+    name = "mcp_list_tools"
     _description_proxy = (
         "Find configured MCP endpoints by names/descriptions without loading their schemas. "
-        "Discovers missing catalogs with a bounded wait. Call endpoints with invoke_mcp; "
-        "inspect full input schemas with mcp_schema."
+        "Discovers missing catalogs with a bounded wait. Call endpoints with mcp_call_tool; "
+        "inspect full input schemas with mcp_tool_schema."
     )
     description = (
         "Find configured MCP endpoints by names/descriptions without loading their schemas. "
-        "Discovers missing catalogs with a bounded wait. Enable exact returned names with enable_mcp_tool before calling them."
+        "Discovers missing catalogs with a bounded wait. Enable exact returned names with mcp_enable_tool before calling them."
     )
     schema = {
         "type": "function",
         "function": {
-            "name": "search_mcp",
+            "name": "mcp_list_tools",
             "description": description,
             "parameters": {
                 "type": "object",
@@ -2913,16 +2914,16 @@ class SearchMCPTool(_MCPBaseTool):
 class EnableMCPTool(_MCPBaseTool):
     """Enable selected MCP endpoints for this session and expose their full schemas."""
 
-    name = "enable_mcp_tool"
+    name = "mcp_enable_tool"
     description = (
         "Enable selected MCP endpoints for this session and expose their full schemas. "
-        "Pass exact names returned by search_mcp. Additive and idempotent; unknown names reject the entire batch. "
+        "Pass exact names returned by mcp_list_tools. Additive and idempotent; unknown names reject the entire batch. "
         "Does not execute endpoints."
     )
     schema = {
         "type": "function",
         "function": {
-            "name": "enable_mcp_tool",
+            "name": "mcp_enable_tool",
             "description": description,
             "parameters": {
                 "type": "object",
@@ -2930,7 +2931,7 @@ class EnableMCPTool(_MCPBaseTool):
                     "tool": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Exact endpoint names returned by search_mcp.",
+                        "description": "Exact endpoint names returned by mcp_list_tools.",
                     },
                 },
                 "required": ["tool"],
@@ -2944,7 +2945,7 @@ class EnableMCPTool(_MCPBaseTool):
 
     def call(self, state: State, tool: Any = None):
         if not isinstance(tool, list) or any(not isinstance(name, str) or not name for name in tool):
-            raise MCPError("tool must be a list of exact endpoint names from search_mcp")
+            raise MCPError("tool must be a list of exact endpoint names from mcp_list_tools")
         rt = _mcp_runtime(state, self.catalog)
         cat = rt.catalog
         if not rt.initialized and (not cat.virtual_tools or any(name not in cat for name in tool)):
@@ -2965,17 +2966,17 @@ class EnableMCPTool(_MCPBaseTool):
 class MCPSchemaTool(_MCPBaseTool):
     """Show full input schemas for selected MCP endpoints on demand (proxy mode)."""
 
-    name = "mcp_schema"
+    name = "mcp_tool_schema"
     writes: set[str] = set()
     description = (
-        "Show the full input schemas for selected MCP endpoints. Pass exact names from search_mcp. "
-        "Explicit calls always print the schema and count toward invoke_mcp's once-per-visible-context "
+        "Show the full input schemas for selected MCP endpoints. Pass exact names from mcp_list_tools. "
+        "Explicit calls always print the schema and count toward mcp_call_tool's once-per-visible-context "
         "budget so validation errors avoid repeating a schema already in context."
     )
     schema = {
         "type": "function",
         "function": {
-            "name": "mcp_schema",
+            "name": "mcp_tool_schema",
             "description": description,
             "parameters": {
                 "type": "object",
@@ -2983,7 +2984,7 @@ class MCPSchemaTool(_MCPBaseTool):
                     "tools": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Exact MCP tool names (as returned by search_mcp).",
+                        "description": "Exact MCP tool names (as returned by mcp_list_tools).",
                     },
                 },
                 "required": ["tools"],
@@ -2996,7 +2997,7 @@ class MCPSchemaTool(_MCPBaseTool):
         if not isinstance(tools, list) or not tools or any(
             not isinstance(name, str) or not name.strip() for name in tools
         ):
-            raise MCPError("tools must be a non-empty list of exact endpoint names from search_mcp")
+            raise MCPError("tools must be a non-empty list of exact endpoint names from mcp_list_tools")
         rt = _mcp_runtime(state, self.catalog)
         cat = rt.catalog
         cleaned = [name.strip() for name in tools]
@@ -3069,11 +3070,11 @@ def _link_mcp_attachments(
 class InvokeMCPTool(_MCPBaseTool):
     """Invoke one MCP endpoint through a single stable proxy tool (proxy mode)."""
 
-    name = "invoke_mcp"
+    name = "mcp_call_tool"
     optional_reads = {"tool_schemas", "attachment_store"}
     writes: set[str] = {"attachment_store"}
     description = (
-        "Invoke one MCP endpoint through a stable proxy. Pass an exact name from search_mcp "
+        "Invoke one MCP endpoint through a stable proxy. Pass an exact name from mcp_list_tools "
         "(or a bare tool name with optional 'server') and a JSON object of arguments. "
         "Arguments are validated against the endpoint schema before dispatch; validation errors "
         "return the diagnosis and, if not already visible in context, the expected schema."
@@ -3081,14 +3082,14 @@ class InvokeMCPTool(_MCPBaseTool):
     schema = {
         "type": "function",
         "function": {
-            "name": "invoke_mcp",
+            "name": "mcp_call_tool",
             "description": description,
             "parameters": {
                 "type": "object",
                 "properties": {
                     "tool": {
                         "type": "string",
-                        "description": "Exact MCP tool name from search_mcp, or a bare tool name (optionally with 'server').",
+                        "description": "Exact MCP tool name from mcp_list_tools, or a bare tool name (optionally with 'server').",
                     },
                     "args": {
                         "type": "object",
@@ -3107,7 +3108,7 @@ class InvokeMCPTool(_MCPBaseTool):
 
     def call(self, state: State, tool: Any = None, args: Any = None, server: Any = None):
         if not isinstance(tool, str) or not tool.strip():
-            raise MCPError("tool must be a non-empty endpoint name from search_mcp")
+            raise MCPError("tool must be a non-empty endpoint name from mcp_list_tools")
         if server is not None and (not isinstance(server, str) or not server.strip()):
             raise MCPError("server must be a non-empty configured server name or null")
         if args is None:
@@ -3118,7 +3119,7 @@ class InvokeMCPTool(_MCPBaseTool):
         if tool_name in _RESERVED_CONTROL_NAMES:
             return (
                 f"ERROR: {tool_name!r} is a direct top-level tool, not an MCP server endpoint. "
-                f"Call {tool_name}(...) directly instead of passing it to invoke_mcp."
+                f"Call {tool_name}(...) directly instead of passing it to mcp_call_tool."
             )
         rt = _mcp_runtime(state, self.catalog)
         cat = rt.catalog
@@ -3201,7 +3202,7 @@ class MCPVirtualToolRouter:
         if tc.name not in enabled:
             self._finish_error(
                 tc,
-                MCPError(f"MCP endpoint {tc.name!r} is disabled. Use enable_mcp_tool(tool=[{tc.name!r}]) first."),
+                MCPError(f"MCP endpoint {tc.name!r} is disabled. Use mcp_enable_tool(tool=[{tc.name!r}]) first."),
                 event.ts,
                 emit,
             )
@@ -3399,19 +3400,19 @@ class MCPCompletionHandler:
         if isinstance(val, MCPInitResult):
             cat = _update_catalog(state, self.catalog, val.catalog)
             _sync_mcp_surface(state, cat, schema_mode)
-            if tool_name == "mcp_schema":
+            if tool_name == "mcp_tool_schema":
                 raw_tools = args.get("tools")
                 tools_list = [t for t in raw_tools if isinstance(t, str)] if isinstance(raw_tools, list) else []
                 body = _execute_mcp_schema(state, cat, tools_list, record_dump=False)
                 self._queue_interrupt(state, _format_mcp_interrupt(header, body), emit)
                 return
-            if tool_name == "enable_mcp_tool":
+            if tool_name == "mcp_enable_tool":
                 raw_tool = args.get("tool")
                 tool_list = [t for t in raw_tool if isinstance(t, str)] if isinstance(raw_tool, list) else []
                 body, _ = _execute_enable_mcp(state, cat, tool_list)
                 self._queue_interrupt(state, _format_mcp_interrupt(header, body), emit)
                 return
-            if tool_name == "invoke_mcp":
+            if tool_name == "mcp_call_tool":
                 target = str(args.get("tool") or "").strip()
                 server_raw = args.get("server")
                 server_name = server_raw.strip() if isinstance(server_raw, str) and server_raw.strip() else None
@@ -3431,7 +3432,7 @@ class MCPCompletionHandler:
                     tag="tool",
                 )
                 rt.detached_ops[follow_op_id] = {
-                    "tool": "invoke_mcp",
+                    "tool": "mcp_call_tool",
                     "args": args,
                     "virtual_name": vtool.virtual_name,
                     "phase": "exec",
@@ -3765,7 +3766,7 @@ def _mcp_settings() -> list[Setting]:
             choices=("proxy", "native"),
             value_labels={
                 "proxy": "Proxy (frozen tool surface)",
-                "native": "Native (enable_mcp_tool)",
+                "native": "Native (mcp_enable_tool)",
             },
             get=lambda ctx, _box=box: _get_schema_mode_setting(_box),
             set=lambda ctx, value, _box=box: _set_schema_mode_setting(_box, value, ctx),
@@ -3773,7 +3774,7 @@ def _mcp_settings() -> list[Setting]:
             apply="reload",
             help=(
                 "Proxy keeps a fixed 4-tool surface for prompt-cache stability; "
-                "native exposes enable_mcp_tool to publish individual MCP schemas. Reload to apply."
+                "native exposes mcp_enable_tool to publish individual MCP schemas. Reload to apply."
             ),
         ),
         Setting(
@@ -4140,7 +4141,7 @@ class _SimMCPWorld:
         mapping = self._virtual_tools.get(virtual_name)
         if mapping is None:
             return (
-                f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run search_mcp and mcp_status.",
+                f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run mcp_list_tools and mcp_status.",
                 True,
             )
         cfg = self._servers.get(mapping.server_name)
@@ -4190,7 +4191,7 @@ def _register_sim_handlers_impl(sim: Any, rng: Any) -> None:
 
     world = _SimMCPWorld()
     # Mirror MCPClientDriver.start() pushing the initial discovered catalog so
-    # enable_mcp_tool and MCPToolSchemaPublisher have a live catalog immediately
+    # mcp_enable_tool and MCPToolSchemaPublisher have a live catalog immediately
     # (including after crash/restore or shutdown/resume).
     sim.inject(MCPCatalogUpdated(catalog=world.virtual_tools), delay=0.0)
 
@@ -4307,7 +4308,7 @@ def fuzz_tool_args(tool_name: str, rng: Any, state: State) -> dict[str, Any] | N
     """Generate arguments for MCP management, proxy, and virtual tools during DST fuzzing."""
     if tool_name == "mcp_status":
         return {}
-    if tool_name == "search_mcp":
+    if tool_name == "mcp_list_tools":
         args: dict[str, Any] = {
             "query": rng.choice(["", "file", "git", "docs", "read", "search", "status"]),
             "limit": rng.choice([5, 10, 20]),
@@ -4317,13 +4318,13 @@ def fuzz_tool_args(tool_name: str, rng: Any, state: State) -> dict[str, Any] | N
         if server is not None:
             args["server"] = server
         return args
-    if tool_name == "mcp_schema":
+    if tool_name == "mcp_tool_schema":
         cat = _read_runtime_catalog(state)
         available = sorted(cat.virtual_tools) if cat is not None and hasattr(cat, "virtual_tools") else []
         if not available:
             return {"tools": ["mcp_missing_tool"]}
         return {"tools": sorted(rng.sample(available, min(len(available), rng.randint(1, 2))))}
-    if tool_name == "invoke_mcp":
+    if tool_name == "mcp_call_tool":
         cat = _read_runtime_catalog(state)
         vtools = cat.virtual_tools if cat is not None and hasattr(cat, "virtual_tools") else {}
         available = sorted(vtools)
@@ -4335,7 +4336,7 @@ def fuzz_tool_args(tool_name: str, rng: Any, state: State) -> dict[str, Any] | N
             victim = rng.choice(sorted(args))
             del args[victim]
         return {"tool": name, "args": args}
-    if tool_name == "enable_mcp_tool":
+    if tool_name == "mcp_enable_tool":
         cat = _read_runtime_catalog(state)
         vtools = cat.virtual_tools if cat is not None and hasattr(cat, "virtual_tools") else {}
         available = sorted(vtools)
@@ -4403,7 +4404,7 @@ def check_invariants(session: Any) -> None:
 
     enabled_set = set(enabled_list)
     tool_schemas = getattr(state, "tool_schemas", None) or {}
-    is_proxy = "invoke_mcp" in tool_schemas
+    is_proxy = "mcp_call_tool" in tool_schemas
     for name, entry in tool_schemas.items():
         if not _owns_endpoint(entry):
             continue

@@ -54,7 +54,7 @@ try:
             {
                 "id": "probe_enable",
                 "type": "function",
-                "function": {"name": "enable_mcp_tool", "arguments": json.dumps({"tool": [selected]})},
+                "function": {"name": "mcp_enable_tool", "arguments": json.dumps({"tool": [selected]})},
             }
         ],
     }))

@@ -1,6 +1,6 @@
 # azo-plugin-mcp-client
 
-Userspace Agent Zoo plugin for configured stdio or Streamable HTTP MCP servers. Discovery fills a local catalog. By default, endpoints are exposed through a frozen proxy tool surface (`mcp_status`, `search_mcp`, `mcp_schema`, `invoke_mcp`) that never mutates `state.tool_schemas` mid-session, keeping provider prompt-cache prefixes stable. No native provider tool-search feature is required.
+Userspace Agent Zoo plugin for configured stdio or Streamable HTTP MCP servers. Discovery fills a local catalog. By default, endpoints are exposed through a frozen proxy tool surface (`mcp_status`, `mcp_list_tools`, `mcp_tool_schema`, `mcp_call_tool`) that never mutates `state.tool_schemas` mid-session, keeping provider prompt-cache prefixes stable. No native provider tool-search feature is required.
 
 ## Install and configure
 
@@ -29,18 +29,18 @@ The config also accepts optional top-level `schema_mode` (`"proxy"` default, `"n
 ## Search, schema, invoke (proxy mode, default)
 
 ```python
-search_mcp(query="inspect", server="rea")
-mcp_schema(tools=["mcp_rea_inspect_binary"])  # optional: full input schemas
-invoke_mcp(tool="mcp_rea_inspect_binary", args={"path": "/repo/app.py"})
+mcp_list_tools(query="inspect", server="rea")
+mcp_tool_schema(tools=["mcp_rea_inspect_binary"])  # optional: full input schemas
+mcp_call_tool(tool="mcp_rea_inspect_binary", args={"path": "/repo/app.py"})
 ```
 
-A fresh session exposes only `mcp_status`, `search_mcp`, `mcp_schema`, and `invoke_mcp`, and none of these calls mutates `state.tool_schemas`. On the first MCP tool call of any kind (`mcp_status`, `search_mcp`, `mcp_schema`, `invoke_mcp`, or `enable_mcp_tool`), lazy server discovery runs automatically and background discovery polling starts once initialized (re-reading config and re-listing enabled servers every `discovery_interval_seconds`, emitting catalog updates only when tools drift). If initialization or tool execution completes within the tool batch deadline, the result returns immediately in the same turn; if it exceeds the deadline, the operation detaches into the background (like `terminal_run`), executes the requested tool automatically once initialization completes, and notifies the agent via an interrupt with the result and any binary attachments.
+A fresh session exposes only `mcp_status`, `mcp_list_tools`, `mcp_tool_schema`, and `mcp_call_tool`, and none of these calls mutates `state.tool_schemas`. On the first MCP tool call of any kind (`mcp_status`, `mcp_list_tools`, `mcp_tool_schema`, `mcp_call_tool`, or `mcp_enable_tool`), lazy server discovery runs automatically and background discovery polling starts once initialized (re-reading config and re-listing enabled servers every `discovery_interval_seconds`, emitting catalog updates only when tools drift). If initialization or tool execution completes within the tool batch deadline, the result returns immediately in the same turn; if it exceeds the deadline, the operation detaches into the background (like `terminal_run`), executes the requested tool automatically once initialization completes, and notifies the agent via an interrupt with the result and any binary attachments.
 
-`mcp_schema(tools: list[str])` prints full input schemas for selected endpoints and records them in durable session state (`schema_dumps`, keyed by entry index and schema hash). `invoke_mcp(tool, args=None, server=None)` resolves an exact virtual name or bare tool name (with optional `server`), validates `args` against the cached JSON schema before dispatch, and on mismatch returns a diagnosis-first error plus the expected schema—at most once per visible, unchanged context (automatically re-dumping after compaction, `/forget`, or server-side schema drift). Binary MCP tool results (`image`, `audio`, and embedded binary `resource` blocks of any concrete MIME type) are decoded into Agent Zoo's `AttachmentStore` and linked to the tool result or interrupt message for native multimodal rendering rather than dumped as raw base64.
+`mcp_tool_schema(tools: list[str])` prints full input schemas for selected endpoints and records them in durable session state (`schema_dumps`, keyed by entry index and schema hash). `mcp_call_tool(tool, args=None, server=None)` resolves an exact virtual name or bare tool name (with optional `server`), validates `args` against the cached JSON schema before dispatch, and on mismatch returns a diagnosis-first error plus the expected schema—at most once per visible, unchanged context (automatically re-dumping after compaction, `/forget`, or server-side schema drift). Binary MCP tool results (`image`, `audio`, and embedded binary `resource` blocks of any concrete MIME type) are decoded into Agent Zoo's `AttachmentStore` and linked to the tool result or interrupt message for native multimodal rendering rather than dumped as raw base64.
 
 ## Native mode (opt-in)
 
-Set `"schema_mode": "native"` in the MCP config file (or pass `schema_mode="native"` to `mcp_client_feature`) to restore `enable_mcp_tool`. A fresh native-mode session exposes `mcp_status`, `search_mcp`, and `enable_mcp_tool`. `enable_mcp_tool(tool: list[str])` is additive, atomic, idempotent, and persisted per session; note that publishing endpoint schemas mutates `state.tool_schemas` mid-session and invalidates provider prompt-cache prefixes. Switching a session from native to proxy mode strips leftover owned endpoints.
+Set `"schema_mode": "native"` in the MCP config file (or pass `schema_mode="native"` to `mcp_client_feature`) to restore `mcp_enable_tool`. A fresh native-mode session exposes `mcp_status`, `mcp_list_tools`, and `mcp_enable_tool`. `mcp_enable_tool(tool: list[str])` is additive, atomic, idempotent, and persisted per session; note that publishing endpoint schemas mutates `state.tool_schemas` mid-session and invalidates provider prompt-cache prefixes. Switching a session from native to proxy mode strips leftover owned endpoints.
 
 ## Protocol support
 

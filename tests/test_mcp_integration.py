@@ -62,7 +62,7 @@ class IntegrationTests(unittest.TestCase):
                     self.assertEqual(len(registry.virtual_tools), 2)
                     self.assertEqual(len(session.state.tool_schemas), 3)
 
-                    found = _runtime_call(rt, session, "search_mcp", query="first")
+                    found = _runtime_call(rt, session, "mcp_list_tools", query="first")
                     self.assertFalse(found.error, found.result)
                     self.assertEqual(found.result, "mcp_fake_first — MCP tool first from server fake")
                     self.assertEqual(len(session.state.tool_schemas), 3)
@@ -70,7 +70,7 @@ class IntegrationTests(unittest.TestCase):
                     disabled_call = _runtime_call(rt, session, "mcp_fake_first")
                     self.assertTrue(disabled_call.error)
 
-                    enabled = _runtime_call(rt, session, "enable_mcp_tool", tool=["mcp_fake_first"])
+                    enabled = _runtime_call(rt, session, "mcp_enable_tool", tool=["mcp_fake_first"])
                     self.assertFalse(enabled.error, enabled.result)
                     self.assertEqual(len(session.state.tool_schemas), 4)
                     self.assertNotIn("mcp_fake_second", session.state.tool_schemas)
