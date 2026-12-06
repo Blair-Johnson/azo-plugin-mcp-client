@@ -2623,27 +2623,27 @@ def _format_mcp_detach_message(tool_name: str, args: dict[str, Any], *, phase: s
             return (
                 f"MCP servers are still initializing (exceeded tool deadline). "
                 f"Your invoke_mcp({target!r}) call is queued and will execute automatically once initialization "
-                "completes; you will be notified via an interrupt with the result. Do not retry or poll while waiting."
+                "completes; you will be notified via an interrupt with the result."
             )
         return (
             f"MCP servers are still initializing (exceeded tool deadline). "
             f"Your {tool_name} request is running in the background and you will be notified automatically "
-            "via an interrupt once initialization completes and the result is ready. Do not retry or poll while waiting."
+            "via an interrupt once initialization completes and the result is ready."
         )
     if tool_name == "invoke_mcp" and isinstance(args.get("tool"), str) and args["tool"].strip():
         target = args["tool"].strip()
         return (
             f"MCP tool {target!r} is still running in the background (exceeded tool deadline). "
-            "You will be notified automatically via an interrupt when it completes. Do not retry or poll while waiting."
+            "You will be notified automatically via an interrupt when it completes."
         )
     if tool_name in _RESERVED_CONTROL_NAMES:
         return (
             f"MCP operation {tool_name} is still running in the background (exceeded tool deadline). "
-            "You will be notified automatically via an interrupt when it completes. Do not retry or poll while waiting."
+            "You will be notified automatically via an interrupt when it completes."
         )
     return (
         f"MCP tool {tool_name!r} is still running in the background (exceeded tool deadline). "
-        "You will be notified automatically via an interrupt when it completes. Do not retry or poll while waiting."
+        "You will be notified automatically via an interrupt when it completes."
     )
 
 
