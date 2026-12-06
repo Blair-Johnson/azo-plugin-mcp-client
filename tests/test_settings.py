@@ -117,7 +117,7 @@ class SettingsTests(unittest.TestCase):
                     server_key: {
                         "disabled server!": {
                             "enabled": False,
-                            timeout_key: 1.125,
+                            timeout_key: 12,
                             "command": "secret-command",
                             "args": ["private"],
                             "env": {"TOKEN": "secret-value"},
@@ -136,38 +136,42 @@ class SettingsTests(unittest.TestCase):
                 listing = dispatch_settings(session, action="list")
                 self.assertTrue(listing["ok"])
                 mcp_rows = [r for r in listing["settings"] if r["key"].startswith("mcp.")]
-                self.assertEqual(len(mcp_rows), 3)
-                self.assertEqual({row["kind"] for row in mcp_rows}, {"bool", "int"})
-                self.assertTrue(all(row["apply"] == "live" for row in mcp_rows))
+                self.assertEqual(len(mcp_rows), 4)
+                self.assertEqual({row["kind"] for row in mcp_rows}, {"bool", "int", "choice"})
                 self.assertNotIn("secret", json.dumps(listing))
-                self.assertEqual({row["value"] for row in mcp_rows}, {False, 1125, 120000})
+                self.assertEqual({row["value"] for row in mcp_rows}, {False, 12, 120, "proxy"})
 
                 res1 = edit(session, listing, "enabled", True)
                 self.assertTrue(res1["ok"], res1)
-                res2 = edit(session, res1, "timeout_ms", 2251)
+                res2 = edit(session, res1, "timeout_seconds", 45)
                 self.assertTrue(res2["ok"], res2)
+                res3 = edit(session, res2, "schema_mode", "native")
+                self.assertTrue(res3["ok"], res3)
 
                 original[server_key]["disabled server!"]["enabled"] = True
-                original[server_key]["disabled server!"][timeout_key] = 2.251
+                original[server_key]["disabled server!"][timeout_key] = 45
+                original["schema_mode"] = "native"
                 self.assertEqual(yaml.safe_load(path.read_text(encoding="utf-8")), original)
 
                 # Fresh pipeline reads persisted values cleanly.
                 session2, _ = build_settings_session()
                 listing2 = dispatch_settings(session2, action="list")
                 mcp_rows2 = [r for r in listing2["settings"] if r["key"].startswith("mcp.")]
-                self.assertEqual({r["value"] for r in mcp_rows2}, {True, 2251, 120000})
+                self.assertEqual({r["value"] for r in mcp_rows2}, {True, 45, 120, "native"})
 
                 # Invalid values are rejected without emitting StoreUpdate.
                 self.assertFalse(edit(session2, listing2, "enabled", 1)["ok"])
-                self.assertFalse(edit(session2, listing2, "timeout_ms", 1.2)["ok"])
-                self.assertFalse(edit(session2, listing2, "timeout_ms", 999)["ok"])
+                self.assertFalse(edit(session2, listing2, "timeout_seconds", 1.2)["ok"])
+                self.assertFalse(edit(session2, listing2, "timeout_seconds", 0)["ok"])
+                self.assertFalse(edit(session2, listing2, "timeout_seconds", 601)["ok"])
+                self.assertFalse(edit(session2, listing2, "schema_mode", "bogus")["ok"])
 
     def test_defaults_and_store_update_preserves_config_filename(self):
         self.path.write_text('{"mcpServers":{"test":{"command":"unused"}}}', encoding="utf-8")
         session, _ = build_settings_session()
         listing = dispatch_settings(session, action="list")
         mcp_rows = [r for r in listing["settings"] if r["key"].startswith("mcp.")]
-        self.assertEqual({r["value"] for r in mcp_rows}, {True, 15000, 120000})
+        self.assertEqual({r["value"] for r in mcp_rows}, {True, 15, 120, "proxy"})
 
         res = edit(session, listing, "enabled", False)
         self.assertTrue(res["ok"])
@@ -188,15 +192,15 @@ class SettingsTests(unittest.TestCase):
                 self.assertNotIn("secret", json.dumps(listing))
                 self.assertEqual(self.path.read_text(encoding="utf-8"), bad)
 
-    def test_fractional_milliseconds_and_persist_failure_rollback(self):
+    def test_fractional_seconds_and_persist_failure_rollback(self):
         self.path.write_text(
-            '{"mcpServers":{"test":{"command":"unused","timeout":1.0001}}}',
+            '{"mcpServers":{"test":{"command":"unused","timeout":1.5}}}',
             encoding="utf-8",
         )
         session, _ = build_settings_session()
         listing = dispatch_settings(session, action="list")
         mcp_rows = [r for r in listing["settings"] if r["key"].startswith("mcp.")]
-        row = next(r for r in mcp_rows if r["kind"] == "int")
+        row = next(r for r in mcp_rows if r["key"].endswith(".timeout_seconds"))
         self.assertIsNone(row["value"])
         self.assertTrue(row["error"])
 

@@ -1224,14 +1224,14 @@ class StreamableHTTPMCPClient(StdioMCPClient):
 
 
 def _parse_discovery_interval(raw: Any) -> float:
-    """Parse and clamp ``discovery_interval_seconds``; fall back to the default."""
+    """Parse and clamp ``discovery_interval_seconds`` (0 disables polling); fall back to the default."""
     if raw is None:
         return _DEFAULT_DISCOVERY_POLL_SECONDS
     try:
         if isinstance(raw, bool):
             raise ValueError
         seconds = float(raw)
-        if not math.isfinite(seconds):
+        if not math.isfinite(seconds) or seconds < 0:
             raise ValueError
     except (TypeError, ValueError):
         log.warning(
@@ -1239,6 +1239,8 @@ def _parse_discovery_interval(raw: Any) -> float:
             raw, _DEFAULT_DISCOVERY_POLL_SECONDS,
         )
         return _DEFAULT_DISCOVERY_POLL_SECONDS
+    if seconds == 0:
+        return 0.0
     return min(_MAX_DISCOVERY_POLL_SECONDS, max(_MIN_DISCOVERY_POLL_SECONDS, seconds))
 
 
@@ -1402,16 +1404,26 @@ class MCPClientRegistry:
     def set_poll_interval(self, seconds: float) -> None:
         """Apply a live discovery interval update immediately without racing disk persistence."""
         interval = _parse_discovery_interval(seconds)
+        start_poller = False
         with self._lock:
             changed = interval != self._poll_interval_seconds
             self._poll_interval_seconds = interval
-        if changed:
+            alive = self._poll_thread is not None and self._poll_thread.is_alive()
+            if interval > 0 and not alive and self._initial_discovery_done and not self._closed:
+                start_poller = True
+        if start_poller:
+            self.begin_polling(immediate=False)
+        elif changed:
             self._poll_wake.set()
 
     def begin_polling(self, *, immediate: bool = True) -> None:
         """Start the idempotent background discovery poller daemon thread."""
         with self._lock:
-            if self._closed or (self._poll_thread is not None and self._poll_thread.is_alive()):
+            if (
+                self._closed
+                or self._poll_interval_seconds <= 0
+                or (self._poll_thread is not None and self._poll_thread.is_alive())
+            ):
                 return
             self._poll_stop.clear()
             self._poll_wake.clear()
@@ -1435,21 +1447,30 @@ class MCPClientRegistry:
                 return
             with self._lock:
                 interval = self._poll_interval_seconds
-            self._poll_wake.wait(timeout=interval)
+            self._poll_wake.wait(timeout=interval if interval > 0 else None)
             self._poll_wake.clear()
             first = False
         while not self._poll_stop.is_set():
+            with self._lock:
+                interval = self._poll_interval_seconds
+            if interval <= 0:
+                self._poll_wake.wait()
+                self._poll_wake.clear()
+                continue
             try:
                 self._load_config(force=first)
                 if self._poll_stop.is_set():
                     return
+                with self._lock:
+                    if self._poll_interval_seconds <= 0:
+                        continue
                 self._discover_all()
             except Exception:
                 log.debug("MCP background discovery poll failed", exc_info=True)
             first = False
             with self._lock:
                 interval = self._poll_interval_seconds
-            self._poll_wake.wait(timeout=interval)
+            self._poll_wake.wait(timeout=interval if interval > 0 else None)
             self._poll_wake.clear()
 
     def _discover_all(self, force: bool = False) -> None:
@@ -3468,35 +3489,51 @@ def _mcp_server_entry(
     return servers_key, entry, key
 
 
-_MIN_DISCOVERY_INTERVAL_MS = 10_000
-_MAX_DISCOVERY_INTERVAL_MS = 3_600_000
+_MIN_TIMEOUT_SECONDS = 1
+_MAX_TIMEOUT_SECONDS = 600
+_MIN_DISCOVERY_INTERVAL_SECONDS = 10
+_MAX_DISCOVERY_INTERVAL_SECONDS = 3600
 
 
-def _parse_ms_setting(raw: Any, min_ms: int, max_ms: int, label: str) -> int:
+def _parse_int_seconds(
+    raw: Any,
+    min_s: int,
+    max_s: int,
+    label: str,
+    *,
+    allow_zero: bool = False,
+) -> int:
     try:
-        milliseconds = Decimal(str(raw)) * 1000
-        if (
-            not milliseconds.is_finite()
-            or milliseconds != milliseconds.to_integral_value()
-            or not min_ms <= milliseconds <= max_ms
-        ):
+        if isinstance(raw, bool):
             raise ValueError
-        return int(milliseconds)
+        seconds = Decimal(str(raw))
+        if not seconds.is_finite() or seconds != seconds.to_integral_value():
+            raise ValueError
+        val = int(seconds)
+        if allow_zero and val == 0:
+            return 0
+        if not min_s <= val <= max_s:
+            raise ValueError
+        return val
     except (InvalidOperation, ValueError):
+        if allow_zero:
+            raise SettingError(
+                f"{label} must be 0 (disabled) or exact integer seconds between {min_s} and {max_s}."
+            ) from None
         raise SettingError(
-            f"{label} must be exact milliseconds between {min_ms} and {max_ms}."
+            f"{label} must be exact integer seconds between {min_s} and {max_s}."
         ) from None
 
 
 def _get_mcp_setting(box: PluginConfigBox, name: str, field_name: str) -> bool | int:
     doc = box.require_loaded()
     _, entry, key = _mcp_server_entry(doc, name, field_name)
-    raw = entry.get(key, True if field_name == "enabled" else _DEFAULT_TIMEOUT_SECONDS)
+    raw = entry.get(key, True if field_name == "enabled" else int(_DEFAULT_TIMEOUT_SECONDS))
     if field_name == "enabled":
         if type(raw) is not bool:
             raise SettingError("MCP enabled must be a boolean.")
         return raw
-    return _parse_ms_setting(raw, 1000, 600000, "MCP timeout")
+    return _parse_int_seconds(raw, _MIN_TIMEOUT_SECONDS, _MAX_TIMEOUT_SECONDS, "MCP timeout")
 
 
 def _set_mcp_setting(
@@ -3507,9 +3544,11 @@ def _set_mcp_setting(
             raise SettingError("MCP enabled must be a boolean.")
         new_val: Any = value
     else:
-        if type(value) is not int or not 1000 <= value <= 600000:
-            raise SettingError("MCP timeout must be integer milliseconds between 1000 and 600000.")
-        new_val = value / 1000
+        if type(value) is not int or not _MIN_TIMEOUT_SECONDS <= value <= _MAX_TIMEOUT_SECONDS:
+            raise SettingError(
+                f"MCP timeout must be integer seconds between {_MIN_TIMEOUT_SECONDS} and {_MAX_TIMEOUT_SECONDS}."
+            )
+        new_val = value
 
     def _updater(doc: dict[str, Any]) -> dict[str, Any]:
         servers_key, entry, key = _mcp_server_entry(doc, name, field_name)
@@ -3525,22 +3564,52 @@ def _set_mcp_setting(
         ctx.submit_io(MCPSyncCatalogRequest(force=True), tag="mcp_settings")
 
 
-def _get_discovery_interval_ms(box: PluginConfigBox) -> int:
+def _get_schema_mode_setting(box: PluginConfigBox) -> str:
+    doc = box.require_loaded()
+    raw = doc.get("schema_mode")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "proxy"
+    if not isinstance(raw, str):
+        raise SettingError("MCP schema_mode must be 'proxy' or 'native'.")
+    mode = raw.strip().lower()
+    if mode not in {"proxy", "native"}:
+        raise SettingError("MCP schema_mode must be 'proxy' or 'native'.")
+    return mode
+
+
+def _set_schema_mode_setting(box: PluginConfigBox, value: Any, ctx: Any) -> None:
+    if not isinstance(value, str) or value not in {"proxy", "native"}:
+        raise SettingError("MCP schema_mode must be 'proxy' or 'native'.")
+
+    def _updater(doc: dict[str, Any]) -> dict[str, Any]:
+        doc["schema_mode"] = value
+        return doc
+
+    box.mutate(ctx, _updater, require_persist=False, tag="mcp_settings")
+
+
+def _get_discovery_interval_seconds(box: PluginConfigBox) -> int:
     doc = box.require_loaded()
     raw = doc.get("discovery_interval_seconds")
     if raw is None:
-        raw = _DEFAULT_DISCOVERY_POLL_SECONDS
-    return _parse_ms_setting(
-        raw, _MIN_DISCOVERY_INTERVAL_MS, _MAX_DISCOVERY_INTERVAL_MS, "MCP discovery interval"
+        raw = int(_DEFAULT_DISCOVERY_POLL_SECONDS)
+    return _parse_int_seconds(
+        raw,
+        _MIN_DISCOVERY_INTERVAL_SECONDS,
+        _MAX_DISCOVERY_INTERVAL_SECONDS,
+        "MCP discovery interval",
+        allow_zero=True,
     )
 
 
 def _set_discovery_interval(box: PluginConfigBox, value: Any, ctx: Any) -> None:
-    if type(value) is not int or not _MIN_DISCOVERY_INTERVAL_MS <= value <= _MAX_DISCOVERY_INTERVAL_MS:
+    if type(value) is not int or (
+        value != 0 and not _MIN_DISCOVERY_INTERVAL_SECONDS <= value <= _MAX_DISCOVERY_INTERVAL_SECONDS
+    ):
         raise SettingError(
-            "MCP discovery interval must be integer milliseconds between 10000 and 3600000."
+            "MCP discovery interval must be 0 (disabled) or integer seconds between 10 and 3600."
         )
-    new_val = value / 1000
+    new_val = value
 
     def _updater(doc: dict[str, Any]) -> dict[str, Any]:
         doc["discovery_interval_seconds"] = new_val
@@ -3557,7 +3626,7 @@ def _set_discovery_interval(box: PluginConfigBox, value: Any, ctx: Any) -> None:
     box.mutate(ctx, _updater, on_rollback=_on_rollback, require_persist=False, tag="mcp_settings")
     if ctx is not None and callable(getattr(ctx, "submit_io", None)):
         ctx.submit_io(
-            MCPSyncCatalogRequest(force=True, discovery_interval_seconds=new_val),
+            MCPSyncCatalogRequest(force=True, discovery_interval_seconds=float(new_val)),
             tag="mcp_settings",
         )
 
@@ -3579,7 +3648,43 @@ def _mcp_settings() -> list[Setting]:
                 apply="reload",
             )
         ]
-    settings: list[Setting] = []
+    settings: list[Setting] = [
+        Setting(
+            "mcp.schema_mode",
+            "Tool schema mode",
+            "choice",
+            choices=("proxy", "native"),
+            value_labels={
+                "proxy": "Proxy (frozen tool surface)",
+                "native": "Native (enable_mcp_tool)",
+            },
+            get=lambda ctx, _box=box: _get_schema_mode_setting(_box),
+            set=lambda ctx, value, _box=box: _set_schema_mode_setting(_box, value, ctx),
+            group="MCP",
+            apply="reload",
+            help=(
+                "Proxy keeps a fixed 4-tool surface for prompt-cache stability; "
+                "native exposes enable_mcp_tool to publish individual MCP schemas. Reload to apply."
+            ),
+        ),
+        Setting(
+            "mcp.discovery_interval_seconds",
+            "Discovery interval (seconds)",
+            "int",
+            get=lambda ctx, _box=box: _get_discovery_interval_seconds(_box),
+            set=lambda ctx, value, _box=box: _set_discovery_interval(_box, value, ctx),
+            group="MCP",
+            apply="live",
+            zero_label="Disabled",
+            help=(
+                "Seconds between background catalog re-polls once an MCP tool is used "
+                "(0 disables periodic re-polling; otherwise 10–3600). "
+                "Changes apply live without connecting to servers on their own."
+            ),
+            min=0,
+            max=_MAX_DISCOVERY_INTERVAL_SECONDS,
+        ),
+    ]
     servers = box.data.get("mcpServers", box.data.get("servers", {})) or {}
     for name, entry in servers.items():
         if not isinstance(entry, dict):
@@ -3588,12 +3693,16 @@ def _mcp_settings() -> list[Setting]:
         prefix = "mcp.server_" + hashlib.sha256(name.encode()).hexdigest()[:16]
         for field_name, label, kind, bounds in (
             ("enabled", "Enabled", "bool", {}),
-            ("timeout_seconds", "Timeout (ms)", "int", {"min": 1000, "max": 600000}),
+            (
+                "timeout_seconds",
+                "Timeout (seconds)",
+                "int",
+                {"min": _MIN_TIMEOUT_SECONDS, "max": _MAX_TIMEOUT_SECONDS},
+            ),
         ):
-            setting_key = "timeout_ms" if field_name == "timeout_seconds" else field_name
             settings.append(
                 Setting(
-                    f"{prefix}.{setting_key}",
+                    f"{prefix}.{field_name}",
                     f"{_clean_token(name)[:100]}: {label}",
                     kind,
                     get=lambda ctx, _box=box, n=name, f=field_name: _get_mcp_setting(_box, n, f),
@@ -3607,23 +3716,6 @@ def _mcp_settings() -> list[Setting]:
                     **bounds,
                 )
             )
-    settings.append(
-        Setting(
-            "mcp.discovery_interval_ms",
-            "Discovery interval (ms)",
-            "int",
-            get=lambda ctx, _box=box: _get_discovery_interval_ms(_box),
-            set=lambda ctx, value, _box=box: _set_discovery_interval(_box, value, ctx),
-            group="MCP",
-            apply="live",
-            help=(
-                "Background re-poll interval for MCP catalogs once an MCP tool is used. "
-                "Changes apply live without connecting to servers on their own."
-            ),
-            min=_MIN_DISCOVERY_INTERVAL_MS,
-            max=_MAX_DISCOVERY_INTERVAL_MS,
-        )
-    )
     return settings
 
 

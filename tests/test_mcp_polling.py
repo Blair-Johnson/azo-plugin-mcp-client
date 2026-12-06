@@ -29,8 +29,10 @@ class DiscoveryIntervalParsingTests(unittest.TestCase):
     def test_defaults_clamping_and_rejections(self):
         default = mcp._DEFAULT_DISCOVERY_POLL_SECONDS
         self.assertEqual(default, 120.0)
-        for bad in (None, "nope", True, False, float("nan"), float("inf"), float("-inf")):
+        for bad in (None, "nope", True, False, -1, -10, float("nan"), float("inf"), float("-inf")):
             self.assertEqual(mcp._parse_discovery_interval(bad), default)
+        self.assertEqual(mcp._parse_discovery_interval(0), 0.0)
+        self.assertEqual(mcp._parse_discovery_interval("0"), 0.0)
         self.assertEqual(mcp._parse_discovery_interval(5), 10.0)
         self.assertEqual(mcp._parse_discovery_interval(99_999), 3600.0)
         self.assertEqual(mcp._parse_discovery_interval("45"), 45.0)
@@ -164,7 +166,7 @@ class BackgroundPollingTests(unittest.TestCase):
                         submitted.append(req)
                         return "op_sync"
 
-                mcp._set_discovery_interval(box, 3_600_000, _Ctx())
+                mcp._set_discovery_interval(box, 3600, _Ctx())
                 self.assertEqual(len(submitted), 1)
                 self.assertEqual(submitted[-1].discovery_interval_seconds, 3600.0)
                 self.assertEqual(len(rollbacks), 1)
@@ -172,6 +174,25 @@ class BackgroundPollingTests(unittest.TestCase):
                 rollbacks[0]()
                 self.assertEqual(len(submitted), 2)
                 self.assertEqual(submitted[-1].discovery_interval_seconds, 15.0)
+
+    def test_zero_discovery_interval_disables_and_re_enables_polling(self):
+        reg, _, polls = self._stub_registry()
+        reg._poll_interval_seconds = 0.0
+        reg._initial_discovery_done = True
+        try:
+            reg.begin_polling(immediate=True)
+            self.assertIsNone(reg._poll_thread)
+            self.assertEqual(polls, [])
+            # Live re-enable starts poller once initial discovery already ran.
+            reg.set_poll_interval(10.0)
+            self.assertIsNotNone(reg._poll_thread)
+            self.assertTrue(reg._poll_thread.is_alive())
+            # Live disable parks poller without issuing additional polls.
+            reg.set_poll_interval(0.0)
+            time.sleep(0.05)
+            self.assertEqual(polls, [])
+        finally:
+            reg.close_all()
 
     def test_unchanged_rediscovery_does_not_emit_catalog_change(self):
         emits: list[dict] = []
@@ -208,18 +229,23 @@ class BackgroundPollingTests(unittest.TestCase):
                 with patch.dict(os.environ, {"AGENT_ZOO_HOME": str(root)}):
                     session, _ = build_settings_session()
                     listing = dispatch_settings(session, action="list")
-                    row = next(r for r in listing["settings"] if r["key"] == "mcp.discovery_interval_ms")
-                    self.assertEqual(row["value"], 3_600_000)
+                    row = next(r for r in listing["settings"] if r["key"] == "mcp.discovery_interval_seconds")
+                    self.assertEqual(row["value"], 3600)
+                    self.assertEqual(row["zero_label"], "Disabled")
 
-                    res = edit(session, listing, "discovery_interval_ms", 15_000)
+                    res = edit(session, listing, "discovery_interval_seconds", 15)
                     self.assertTrue(res["ok"], res)
                     self.assertEqual(json.loads(path.read_text())["discovery_interval_seconds"], 15)
 
+                    res0 = edit(session, res, "discovery_interval_seconds", 0)
+                    self.assertTrue(res0["ok"], res0)
+                    self.assertEqual(json.loads(path.read_text())["discovery_interval_seconds"], 0)
+
                     # Invalid edits rejected without mutating disk.
-                    self.assertFalse(edit(session, res, "discovery_interval_ms", True)["ok"])
-                    self.assertFalse(edit(session, res, "discovery_interval_ms", 5000)["ok"])
-                    self.assertFalse(edit(session, res, "discovery_interval_ms", 15_000.5)["ok"])
-                    self.assertEqual(json.loads(path.read_text())["discovery_interval_seconds"], 15)
+                    self.assertFalse(edit(session, res0, "discovery_interval_seconds", True)["ok"])
+                    self.assertFalse(edit(session, res0, "discovery_interval_seconds", 5)["ok"])
+                    self.assertFalse(edit(session, res0, "discovery_interval_seconds", 15.5)["ok"])
+                    self.assertEqual(json.loads(path.read_text())["discovery_interval_seconds"], 0)
 
                 # Even if disk still holds 3600s (StoreUpdate not yet flushed),
                 # MCPSyncCatalogRequest(discovery_interval_seconds=10.0) wakes the poller.

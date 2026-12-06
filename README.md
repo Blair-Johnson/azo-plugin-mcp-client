@@ -24,7 +24,7 @@ Remote Streamable HTTP servers use `type: "http"`, a complete `url`, and optiona
 }
 ```
 
-The config also accepts optional top-level `schema_mode` (`"proxy"` default, `"native"` opt-in) and `discovery_interval_seconds` (default 120, clamped 10–3600; exposed in `/config` as `mcp.discovery_interval_ms`).
+The config also accepts optional top-level `schema_mode` (`"proxy"` default, `"native"` opt-in; exposed in `/config` as `mcp.schema_mode`) and `discovery_interval_seconds` (default 120, `0` disables periodic re-polling, otherwise clamped 10–3600; exposed in `/config` as `mcp.discovery_interval_seconds`).
 
 ## Search, schema, invoke (proxy mode, default)
 
@@ -57,20 +57,8 @@ The plugin does not implement a general-purpose tool-search system or rely on em
 
 ## `/config` settings
 
-Each configured server exposes **Enabled** (boolean) and **Timeout (ms)**
-(integer, 1000–600000), plus a global **Discovery interval (ms)** entry
-(`mcp.discovery_interval_ms`, integer 10000–3600000). Changing a value applies live
-to any active poller and does not itself connect to a server. Reload after
-adding/removing servers to rebuild the settings catalog. Disabled servers remain
-editable.
+Global MCP settings expose **Tool schema mode** (`mcp.schema_mode`, `"proxy"` or `"native"`, reload to apply) and **Discovery interval (seconds)** (`mcp.discovery_interval_seconds`, `0` = disabled or integer `10`–`3600`, live). Each configured server exposes **Enabled** (boolean) and **Timeout (seconds)** (integer `1`–`600`, live). Live changes apply without connecting to a server on their own. Reload after adding/removing servers or changing `schema_mode` to rebuild the pipeline and settings catalog. Disabled servers remain editable.
 
-Edits use the same `AZO_MCP_CONFIG` / state-home / development-fallback path as
-the runtime, preserve unrelated server and document fields and file permissions,
-and atomically replace the file. JSON/JSONC and YAML are supported; serialization
-may remove comments and change formatting. Invalid/unreadable files fail safely.
-Sub-millisecond or out-of-range configured timeouts are shown as errors, never
-rounded. Concurrent external file edits are not locked (last writer wins).
+Edits use the same `AZO_MCP_CONFIG` / state-home / development-fallback path as the runtime, preserve unrelated server and document fields and file permissions, and atomically replace the file. JSON/JSONC and YAML are supported; serialization may remove comments and change formatting. Invalid/unreadable files fail safely. Fractional-second or out-of-range configured durations are shown as errors, never rounded. Concurrent external file edits are not locked (last writer wins).
 
-Commands, arguments, environment, credentials, URLs, paths, prefixes, prompts, and
-arbitrary nested data are intentionally not exposed. An unreadable document has
-a read-only diagnostic row until repaired and reloaded. No servers means no per-server rows; the global discovery-interval row remains whenever the document is readable.
+Commands, arguments, environment, credentials, URLs, paths, prefixes, prompts, and arbitrary nested data are intentionally not exposed. An unreadable document has a read-only diagnostic row until repaired and reloaded. No servers means no per-server rows; the global schema-mode and discovery-interval rows remain whenever the document is readable.
