@@ -2156,6 +2156,7 @@ class MCPClientRuntime:
 
     catalog: MCPCatalog = field(default_factory=MCPCatalog)
     initialized: bool = False
+    next_invocation_id: int = 1
     detached_ops: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_interrupt_attachments: list[list[dict[str, Any]]] = field(default_factory=list)
 
@@ -2616,33 +2617,41 @@ def _diagnose_invoke(
     return "\n".join(lines)
 
 
-def _format_mcp_detach_message(tool_name: str, args: dict[str, Any], *, phase: str) -> str:
+def _next_mcp_invocation_id(rt: MCPClientRuntime) -> str:
+    inv_id = f"mcp_{rt.next_invocation_id}"
+    rt.next_invocation_id += 1
+    return inv_id
+
+
+def _format_mcp_detach_message(
+    tool_name: str, args: dict[str, Any], *, phase: str, invocation_id: str
+) -> str:
     if phase == "init":
         if tool_name == "invoke_mcp" and isinstance(args.get("tool"), str) and args["tool"].strip():
             target = args["tool"].strip()
             return (
-                f"MCP servers are still initializing (exceeded tool deadline). "
+                f"MCP servers are still initializing (invocation {invocation_id}, exceeded tool deadline). "
                 f"Your invoke_mcp({target!r}) call is queued and will execute automatically once initialization "
                 "completes; you will be notified via an interrupt with the result."
             )
         return (
-            f"MCP servers are still initializing (exceeded tool deadline). "
+            f"MCP servers are still initializing (invocation {invocation_id}, exceeded tool deadline). "
             f"Your {tool_name} request is running in the background and you will be notified automatically "
             "via an interrupt once initialization completes and the result is ready."
         )
     if tool_name == "invoke_mcp" and isinstance(args.get("tool"), str) and args["tool"].strip():
         target = args["tool"].strip()
         return (
-            f"MCP tool {target!r} is still running in the background (exceeded tool deadline). "
+            f"MCP tool {target!r} is still running in the background (invocation {invocation_id}, exceeded tool deadline). "
             "You will be notified automatically via an interrupt when it completes."
         )
     if tool_name in _RESERVED_CONTROL_NAMES:
         return (
-            f"MCP operation {tool_name} is still running in the background (exceeded tool deadline). "
+            f"MCP operation {tool_name} is still running in the background (invocation {invocation_id}, exceeded tool deadline). "
             "You will be notified automatically via an interrupt when it completes."
         )
     return (
-        f"MCP tool {tool_name!r} is still running in the background (exceeded tool deadline). "
+        f"MCP tool {tool_name!r} is still running in the background (invocation {invocation_id}, exceeded tool deadline). "
         "You will be notified automatically via an interrupt when it completes."
     )
 
@@ -2650,10 +2659,11 @@ def _format_mcp_detach_message(tool_name: str, args: dict[str, Any], *, phase: s
 def _format_mcp_interrupt_header(meta: dict[str, Any]) -> str:
     tool_name = str(meta.get("tool") or "mcp")
     args = meta.get("args") if isinstance(meta.get("args"), dict) else {}
+    label = tool_name
     if tool_name == "invoke_mcp":
         target = meta.get("virtual_name") or args.get("tool")
         if target:
-            return f"invoke_mcp({target})"
+            label = f"invoke_mcp({target})"
     elif tool_name == "search_mcp":
         parts = []
         if args.get("query"):
@@ -2661,16 +2671,37 @@ def _format_mcp_interrupt_header(meta: dict[str, Any]) -> str:
         if args.get("server"):
             parts.append(f"server={args['server']!r}")
         if parts:
-            return f"search_mcp({', '.join(parts)})"
+            label = f"search_mcp({', '.join(parts)})"
     elif tool_name == "mcp_schema" and isinstance(args.get("tools"), list) and args["tools"]:
-        return f"mcp_schema({', '.join(str(t) for t in args['tools'][:4])})"
+        label = f"mcp_schema({', '.join(str(t) for t in args['tools'][:4])})"
     elif tool_name == "enable_mcp_tool" and isinstance(args.get("tool"), list) and args["tool"]:
-        return f"enable_mcp_tool({', '.join(str(t) for t in args['tool'][:4])})"
-    return tool_name
+        label = f"enable_mcp_tool({', '.join(str(t) for t in args['tool'][:4])})"
+    inv_id = str(meta.get("invocation_id") or "").strip()
+    return f"{inv_id} | {label}" if inv_id else label
+
+
+def _ensure_blank_line_before_fences(text: str) -> str:
+    """Ensure opening backtick fences follow a blank line so Markdown renderers preserve block order."""
+    if "```" not in text:
+        return text
+    out: list[str] = []
+    open_fence_len = 0
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            ticks = len(stripped) - len(stripped.lstrip("`"))
+            if open_fence_len == 0:
+                if out and out[-1].strip():
+                    out.append("")
+                open_fence_len = ticks
+            elif ticks >= open_fence_len and not stripped[ticks:].strip():
+                open_fence_len = 0
+        out.append(line)
+    return "\n".join(out)
 
 
 def _format_mcp_interrupt(header: str, body: str, *, kind: str = "result") -> str:
-    body_text = (body or "").strip()
+    body_text = _ensure_blank_line_before_fences((body or "").strip())
     tag = f"[MCP background {kind}: {header}]"
     return f"{tag}\n{body_text}" if body_text else tag
 
@@ -2702,11 +2733,13 @@ class _MCPBaseTool(Tool):
         rt = _mcp_runtime(state, self.catalog)
         phase = "init" if not rt.initialized else "exec"
         args = dict(tc.parsed_args or {})
+        invocation_id = _next_mcp_invocation_id(rt)
         rt.detached_ops[op_id] = {
             "tool": tc.name,
             "args": args,
             "phase": phase,
             "schema_mode": self.schema_mode,
+            "invocation_id": invocation_id,
         }
         if tc._gen is not None:
             try:
@@ -2717,7 +2750,7 @@ class _MCPBaseTool(Tool):
         tc.waiting_op = None
         tc._owner = None
         tc.error = False
-        tc.result = _format_mcp_detach_message(tc.name, args, phase=phase)
+        tc.result = _format_mcp_detach_message(tc.name, args, phase=phase, invocation_id=invocation_id)
         emit(ToolCallFinished(tc))
         return True
 
@@ -3184,17 +3217,19 @@ class MCPVirtualToolRouter:
             return False
         rt = _mcp_runtime(state, self.catalog)
         args = dict(tc.parsed_args or {})
+        invocation_id = _next_mcp_invocation_id(rt)
         rt.detached_ops[op_id] = {
             "tool": tc.name,
             "args": args,
             "phase": "exec",
             "schema_mode": "native",
             "virtual_name": tc.name,
+            "invocation_id": invocation_id,
         }
         tc.waiting_op = None
         tc._owner = None
         tc.error = False
-        tc.result = _format_mcp_detach_message(tc.name, args, phase="exec")
+        tc.result = _format_mcp_detach_message(tc.name, args, phase="exec", invocation_id=invocation_id)
         emit(ToolCallFinished(tc))
         return True
 
@@ -3327,6 +3362,7 @@ class MCPCompletionHandler:
                     "virtual_name": vtool.virtual_name,
                     "phase": "exec",
                     "schema_mode": schema_mode,
+                    "invocation_id": meta.get("invocation_id"),
                 }
                 return
             body = f"MCP initialization completed ({len(cat.virtual_tools)} tool(s) discovered)."

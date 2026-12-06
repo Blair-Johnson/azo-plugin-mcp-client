@@ -711,12 +711,13 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
                 tc = session.state.last_tool_calls[-1]
                 self.assertFalse(tc.error, tc.result)
                 self.assertIn("initializing", tc.result.lower())
+                self.assertIn("invocation mcp_1", tc.result)
                 self.assertIn("interrupt", tc.result.lower())
 
                 interrupt_entries = [e for e in session.state.entries if e.system_generated and e.role == "user"]
                 self.assertEqual(len(interrupt_entries), 1, session.state.entries)
                 text = interrupt_entries[0].messages[0]["content"]
-                self.assertIn("[MCP background result:", text)
+                self.assertIn("[MCP background result: mcp_1 |", text)
                 self.assertIn(expected, text)
                 if mode == "native" and tool_name == "enable_mcp_tool":
                     self.assertIn("mcp_chrome_take_screenshot", session.state.tool_schemas)
@@ -764,10 +765,12 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
                 tc = session.state.last_tool_calls[-1]
                 self.assertFalse(tc.error, tc.result)
                 self.assertIn("still running in the background", tc.result.lower())
+                self.assertIn("invocation mcp_1", tc.result)
                 self.assertIn("interrupt", tc.result.lower())
 
                 interrupt_entries = [e for e in session.state.entries if e.system_generated and e.role == "user"]
                 self.assertEqual(len(interrupt_entries), 1)
+                self.assertIn("[MCP background result: mcp_1 |", interrupt_entries[0].messages[0]["content"])
                 session.render()
                 user_msgs = [m for m in session.state.rendered_messages if m.get("role") == "user"]
                 self.assertEqual(len(user_msgs), 1)
@@ -838,6 +841,20 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
         rt.detached_ops[op_shut] = {"tool": "mcp_status", "args": {}, "phase": "init", "schema_mode": "proxy"}
         session.step(IoInterrupted(op_id=op_shut, reason="quiesce:terminate"))
         self.assertEqual(session.state.pending_interrupts, [])
+
+    def test_interrupt_inserts_blank_line_before_fenced_code_blocks_for_tui_order(self):
+        raw = (
+            "MCP TOOL RESULT: chrome_devtools/evaluate_script\n"
+            "Script ran on page and returned:\n"
+            "```json\n"
+            '{"slept_ms":10002}\n'
+            "```"
+        )
+        formatted = mcp._format_mcp_interrupt("mcp_1 | invoke_mcp(mcp_chrome_devtools_evaluate_script)", raw)
+        self.assertIn('Script ran on page and returned:\n\n```json\n{"slept_ms":10002}\n```', formatted)
+        # Already-spaced fences do not gain duplicate blank lines.
+        spaced = "Intro:\n\n```json\n{}\n```"
+        self.assertEqual(mcp._ensure_blank_line_before_fences(spaced), spaced)
 
 
 if __name__ == "__main__":
