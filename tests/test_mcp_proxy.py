@@ -408,8 +408,8 @@ class MCPAttachmentTests(unittest.TestCase):
 
         res = run_tool_call(session, driver, "invoke_mcp", tool="mcp_chrome_take_screenshot", args={})
         self.assertFalse(res.error, res.result)
-        self.assertIn("attached image: chrome_take_screenshot.png (image/png", res.result)
-        self.assertNotIn("chrome_take_screenshot_2", res.result)
+        self.assertIn("[attached image (image/png,", res.result)
+        self.assertNotIn("chrome_take_screenshot", res.result.split("\n", 1)[1])
         self.assertNotIn("omitted", res.result)
         self.assertNotIn(self.png_b64, res.result)
 
@@ -483,8 +483,7 @@ class MCPAttachmentTests(unittest.TestCase):
         }
         res = run_tool_call(session, driver, "invoke_mcp", tool="mcp_chrome_take_screenshot", args={})
         self.assertFalse(res.error, res.result)
-        self.assertIn("attached audio:", res.result)
-        self.assertIn("(audio/wav", res.result)
+        self.assertIn("[attached audio (audio/wav,", res.result)
         self.assertIn("attached resource: clip.mp4 (video/mp4", res.result)
         self.assertNotIn(wav_b64, res.result)
         self.assertNotIn(mp4_b64, res.result)
@@ -510,33 +509,23 @@ class MCPAttachmentTests(unittest.TestCase):
         self.assertIn("unsupported or missing media type", text)
         self.assertNotIn(fake_b64, text)
 
-    def test_attachment_filename_omits_suffix_for_single_binary_and_numbers_multi_binary(self):
+    def test_anonymous_attachments_omit_fake_filenames_while_uri_resources_keep_basename(self):
         mapping = self.registry.virtual_tools["mcp_chrome_take_screenshot"]
-        # Single binary block following a text block omits numeric suffix.
-        text_single, atts_single = mcp._extract_call_result(mapping, {
-            "content": [
-                {"type": "text", "text": "Captured screenshot."},
-                {"type": "image", "data": self.png_b64, "mimeType": "image/png"},
-            ]
-        })
-        self.assertEqual([a.filename for a in atts_single], ["chrome_take_screenshot.png"])
-        self.assertIn("chrome_take_screenshot.png", text_single)
-
-        # Multiple binary blocks in one tool call use 1-based binary ordinals (_1, _2).
         wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt ").decode("ascii")
-        text_multi, atts_multi = mcp._extract_call_result(mapping, {
+        text, atts = mcp._extract_call_result(mapping, {
             "content": [
                 {"type": "text", "text": "Captured media."},
                 {"type": "image", "data": self.png_b64, "mimeType": "image/png"},
                 {"type": "audio", "data": wav_b64, "mimeType": "audio/wav"},
+                {"type": "resource", "resource": {"uri": "file:///tmp/report.png", "mimeType": "image/png", "blob": self.png_b64}},
             ]
         })
-        self.assertEqual(
-            [a.filename for a in atts_multi],
-            ["chrome_take_screenshot_1.png", "chrome_take_screenshot_2.wav"],
-        )
-        self.assertIn("chrome_take_screenshot_1.png", text_multi)
-        self.assertIn("chrome_take_screenshot_2.wav", text_multi)
+        self.assertEqual([a.filename for a in atts], [None, None, "report.png"])
+        self.assertIn("[attached image (image/png,", text)
+        self.assertIn("[attached audio (audio/wav,", text)
+        self.assertIn("[attached resource: report.png (image/png,", text)
+        self.assertNotIn("chrome_take_screenshot.png", text)
+        self.assertNotIn("chrome_take_screenshot_1", text)
 
 
 class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):

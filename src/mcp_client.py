@@ -1838,7 +1838,7 @@ class MCPAttachment:
 
     media_type: str
     data: bytes
-    filename: str
+    filename: str | None = None
     source_path: str = ""
 
 
@@ -1859,32 +1859,10 @@ def _normalize_mcp_mime(raw: Any) -> str:
     return "image/jpeg" if mt == "image/jpg" else mt
 
 
-_COMMON_MIME_EXTENSIONS: dict[str, str] = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-    "application/pdf": ".pdf",
-    "audio/wav": ".wav",
-    "audio/x-wav": ".wav",
-    "audio/mpeg": ".mp3",
-    "audio/ogg": ".ogg",
-    "audio/webm": ".webm",
-    "audio/flac": ".flac",
-    "video/mp4": ".mp4",
-    "video/webm": ".webm",
-}
-
-
-def _guess_mime_extension(mime: str) -> str:
-    return _COMMON_MIME_EXTENSIONS.get(mime) or mimetypes.guess_extension(mime, strict=False) or ""
-
-
 def _decode_mcp_attachment(
     raw_data: Any,
     raw_mime: Any,
     *,
-    default_stem: str,
     source_uri: str = "",
 ) -> tuple[MCPAttachment | None, str]:
     if not isinstance(raw_data, str) or not raw_data.strip():
@@ -1933,31 +1911,17 @@ def _decode_mcp_attachment(
     if not mime or mime == "application/octet-stream" or not _STANDARD_MIME_RE.match(mime):
         return None, f"unsupported or missing media type {mime or 'unknown'!r}"
 
-    ext = _guess_mime_extension(mime)
-    base = ""
+    filename: str | None = None
     if source_uri:
         candidate = source_uri.rsplit("/", 1)[-1].split("?", 1)[0].strip()
         if candidate and "/" not in candidate and "\\" not in candidate and "\x00" not in candidate:
-            base = candidate[:120]
-    filename = base or f"{_clean_token(default_stem)[:80]}{ext}"
+            filename = candidate[:120]
     if callable(validate_tool_blob_data) and mime in NATIVE_BLOB_MEDIA_TYPES:
         try:
-            validate_tool_blob_data(mime, raw_bytes, filename)
+            validate_tool_blob_data(mime, raw_bytes, filename or "attachment")
         except ValueError as exc:
             return None, str(exc)
     return MCPAttachment(media_type=mime, data=raw_bytes, filename=filename, source_path=source_uri), ""
-
-
-def _is_binary_content_block(block: Any) -> bool:
-    if not isinstance(block, dict):
-        return False
-    block_type = block.get("type")
-    if block_type in {"image", "audio"}:
-        return True
-    if block_type == "resource":
-        res = block.get("resource", block)
-        return isinstance(res, dict) and isinstance(res.get("blob"), str)
-    return False
 
 
 def _extract_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> tuple[str, tuple[MCPAttachment, ...]]:
@@ -1967,25 +1931,12 @@ def _extract_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> tup
     max_count, _, max_total = _attachment_limits()
     used_bytes = 0
     content = result.get("content")
-    binary_count = sum(1 for block in content if _is_binary_content_block(block)) if isinstance(content, list) else 0
-    att_ordinal = 0
 
     def _try_attach(kind: str, raw_data: Any, raw_mime: Any, uri: str = "") -> str:
-        nonlocal used_bytes, att_ordinal
-        att_ordinal += 1
+        nonlocal used_bytes
         if len(attachments) >= max_count:
             return f"[{kind} omitted: exceeds {max_count}-attachment limit per tool call]"
-        stem = (
-            f"{mapping.server_name}_{mapping.tool_name}"
-            if binary_count <= 1
-            else f"{mapping.server_name}_{mapping.tool_name}_{att_ordinal}"
-        )
-        att, reason = _decode_mcp_attachment(
-            raw_data,
-            raw_mime,
-            default_stem=stem,
-            source_uri=uri,
-        )
+        att, reason = _decode_mcp_attachment(raw_data, raw_mime, source_uri=uri)
         if att is None:
             mime_note = f"; mimeType={raw_mime}" if raw_mime else ""
             uri_note = f"; uri={uri}" if uri else ""
@@ -1995,7 +1946,9 @@ def _extract_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> tup
         attachments.append(att)
         used_bytes += len(att.data)
         uri_note = f", uri={uri}" if uri else ""
-        return f"[attached {kind}: {att.filename} ({att.media_type}, {len(att.data):,} bytes{uri_note})]"
+        if att.filename:
+            return f"[attached {kind}: {att.filename} ({att.media_type}, {len(att.data):,} bytes{uri_note})]"
+        return f"[attached {kind} ({att.media_type}, {len(att.data):,} bytes{uri_note})]"
 
     structured = result.get("structuredContent")
     if isinstance(content, list) and content:
