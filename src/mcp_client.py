@@ -75,6 +75,7 @@ from agent_utils.core.events import (
     IoFailed,
     IoInterrupted,
     IoLost,
+    ReadinessReady,
     RenderRequested,
     RunToolCall,
     SessionRestored,
@@ -1549,7 +1550,11 @@ class MCPClientRegistry:
         for name in names:
             self._schedule_discovery(name)
         if names:
-            self._wait_for_discovery(names, max_wait + 1.0, max_cap=60.0)
+            self._wait_for_discovery(
+                names,
+                max_wait + 1.0,
+                max_cap=_MAX_SERVER_TIMEOUT_SECONDS + 1.0,
+            )
         with self._lock:
             if self._closed:
                 return
@@ -1894,7 +1899,10 @@ def _decode_mcp_attachment(
         header, b64 = b64.split(";base64,", 1)
         if not mime or mime.endswith("/*"):
             mime = _normalize_mcp_mime(header[5:])
+    b64 = re.sub(r"\s+", "", b64)
     _, max_each, _ = _attachment_limits()
+    if not b64:
+        return None, "missing base64 payload"
     if len(b64) > (max_each * 4 // 3) + 64:
         return None, f"payload exceeds {max_each:,}-byte attachment limit"
     try:
@@ -1934,8 +1942,14 @@ def _decode_mcp_attachment(
 
     filename: str | None = None
     if source_uri:
-        candidate = source_uri.rsplit("/", 1)[-1].split("?", 1)[0].strip()
-        if candidate and "/" not in candidate and "\\" not in candidate and "\x00" not in candidate:
+        candidate = source_uri.rsplit("/", 1)[-1].split("?", 1)[0].split("#", 1)[0].strip()
+        if (
+            candidate
+            and candidate not in {".", ".."}
+            and "/" not in candidate
+            and "\\" not in candidate
+            and "\x00" not in candidate
+        ):
             filename = candidate[:120]
     if callable(validate_tool_blob_data) and mime in NATIVE_BLOB_MEDIA_TYPES:
         try:
@@ -2159,6 +2173,7 @@ class MCPClientRuntime:
     next_invocation_id: int = 1
     detached_ops: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_interrupt_attachments: list[list[dict[str, Any]]] = field(default_factory=list)
+    active_call_phase: dict[str, tuple[str, str | None]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -2687,23 +2702,27 @@ def _ensure_blank_line_before_fences(text: str) -> str:
     out: list[str] = []
     open_fence_len = 0
     for line in text.split("\n"):
-        stripped = line.lstrip()
-        if stripped.startswith("```"):
+        leading_spaces = len(line) - len(line.lstrip(" "))
+        stripped = line[leading_spaces:]
+        if leading_spaces <= 3 and stripped.startswith("```"):
             ticks = len(stripped) - len(stripped.lstrip("`"))
+            rest = stripped[ticks:]
             if open_fence_len == 0:
-                if out and out[-1].strip():
-                    out.append("")
-                open_fence_len = ticks
-            elif ticks >= open_fence_len and not stripped[ticks:].strip():
+                if "`" not in rest:
+                    if out and out[-1].strip():
+                        out.append("")
+                    open_fence_len = ticks
+            elif ticks >= open_fence_len and not rest.strip():
                 open_fence_len = 0
         out.append(line)
     return "\n".join(out)
 
 
 def _format_mcp_interrupt(header: str, body: str, *, kind: str = "result") -> str:
-    body_text = _ensure_blank_line_before_fences((body or "").strip())
+    body_text = (body or "").strip()
     tag = f"[MCP background {kind}: {header}]"
-    return f"{tag}\n{body_text}" if body_text else tag
+    full = f"{tag}\n{body_text}" if body_text else tag
+    return _ensure_blank_line_before_fences(full)
 
 
 class _MCPBaseTool(Tool):
@@ -2726,21 +2745,48 @@ class _MCPBaseTool(Tool):
     def _sync_surface(self, state: State, catalog: MCPCatalog) -> None:
         _sync_mcp_surface(state, catalog, self.schema_mode)
 
+    def _current_tool_call_id(self, state: State) -> str | None:
+        pending = getattr(state, "pending_tool_calls", None) or ()
+        cursor = getattr(state, "tool_cursor", -1)
+        if 0 <= cursor < len(pending):
+            tc = pending[cursor]
+            if tc._owner is self and tc.result is None:
+                return tc.id
+        for tc in pending:
+            if tc._owner is self and tc.result is None and tc.waiting_op is None:
+                return tc.id
+        return None
+
+    def _set_active_phase(
+        self, state: State, phase: str, virtual_name: str | None = None
+    ) -> str | None:
+        tc_id = self._current_tool_call_id(state)
+        if tc_id is not None:
+            _mcp_runtime(state, self.catalog).active_call_phase[tc_id] = (phase, virtual_name)
+        return tc_id
+
     def on_deadline(self, tc: ToolCall, state: State, emit: EmitFn) -> bool:
         op_id = tc.waiting_op
         if op_id is None:
             return False
         rt = _mcp_runtime(state, self.catalog)
-        phase = "init" if not rt.initialized else "exec"
+        phase_info = rt.active_call_phase.pop(tc.id, None)
+        if phase_info is not None:
+            phase, virtual_name = phase_info
+        else:
+            phase, virtual_name = ("init" if not rt.initialized else "exec"), None
         args = dict(tc.parsed_args or {})
         invocation_id = _next_mcp_invocation_id(rt)
-        rt.detached_ops[op_id] = {
+        meta: dict[str, Any] = {
             "tool": tc.name,
             "args": args,
             "phase": phase,
             "schema_mode": self.schema_mode,
             "invocation_id": invocation_id,
         }
+        if virtual_name:
+            meta["virtual_name"] = virtual_name
+        rt.detached_ops[op_id] = meta
         if tc._gen is not None:
             try:
                 tc._gen.close()
@@ -2901,8 +2947,13 @@ class EnableMCPTool(_MCPBaseTool):
             raise MCPError("tool must be a list of exact endpoint names from search_mcp")
         rt = _mcp_runtime(state, self.catalog)
         cat = rt.catalog
-        if not rt.initialized and not cat.virtual_tools:
-            outcome = yield MCPInitRequest()
+        if not rt.initialized and (not cat.virtual_tools or any(name not in cat for name in tool)):
+            tc_id = self._set_active_phase(state, "init")
+            try:
+                outcome = yield MCPInitRequest()
+            finally:
+                if tc_id is not None:
+                    rt.active_call_phase.pop(tc_id, None)
             rt.initialized = True
             if isinstance(outcome, MCPInitResult):
                 cat = _update_catalog(state, self.catalog, outcome.catalog)
@@ -2948,8 +2999,14 @@ class MCPSchemaTool(_MCPBaseTool):
             raise MCPError("tools must be a non-empty list of exact endpoint names from search_mcp")
         rt = _mcp_runtime(state, self.catalog)
         cat = rt.catalog
-        if not rt.initialized and not cat.virtual_tools:
-            outcome = yield MCPInitRequest()
+        cleaned = [name.strip() for name in tools]
+        if not rt.initialized and (not cat.virtual_tools or any(name not in cat for name in cleaned)):
+            tc_id = self._set_active_phase(state, "init")
+            try:
+                outcome = yield MCPInitRequest()
+            finally:
+                if tc_id is not None:
+                    rt.active_call_phase.pop(tc_id, None)
             rt.initialized = True
             if isinstance(outcome, MCPInitResult):
                 cat = _update_catalog(state, self.catalog, outcome.catalog)
@@ -3065,43 +3122,42 @@ class InvokeMCPTool(_MCPBaseTool):
             )
         rt = _mcp_runtime(state, self.catalog)
         cat = rt.catalog
-        if not rt.initialized and not cat.virtual_tools:
-            init_outcome = yield MCPInitRequest()
+        server_name = server.strip() if server else None
+        vtool, error = _resolve_invoke_target(cat, tool_name, server_name)
+        if not rt.initialized and (not cat.virtual_tools or vtool is None):
+            tc_id = self._set_active_phase(state, "init")
+            try:
+                init_outcome = yield MCPInitRequest()
+            finally:
+                if tc_id is not None:
+                    rt.active_call_phase.pop(tc_id, None)
             rt.initialized = True
             if isinstance(init_outcome, MCPInitResult):
                 cat = _update_catalog(state, self.catalog, init_outcome.catalog)
                 self._sync_surface(state, cat)
-        vtool, error = _resolve_invoke_target(cat, tool_name, server.strip() if server else None)
+            vtool, error = _resolve_invoke_target(cat, tool_name, server_name)
         if vtool is None:
             return error
         params = _tool_parameters(vtool.schema)
         issues = _validate_tool_args(params, args)
         if issues:
             return _diagnose_invoke(state, vtool, params, issues)
-        outcome = yield MCPCallToolRequest(virtual_name=vtool.virtual_name, arguments=dict(args))
+        tc_id = self._set_active_phase(state, "exec", vtool.virtual_name)
+        try:
+            outcome = yield MCPCallToolRequest(virtual_name=vtool.virtual_name, arguments=dict(args))
+        finally:
+            if tc_id is not None:
+                rt.active_call_phase.pop(tc_id, None)
         rt.initialized = True
         if isinstance(outcome, MCPCallResult):
             if outcome.catalog is not None:
                 _update_catalog(state, self.catalog, outcome.catalog)
             if outcome.attachments:
-                tc_id = self._current_tool_call_id(state)
-                _link_mcp_attachments(state, tc_id, outcome.attachments)
+                _link_mcp_attachments(state, self._current_tool_call_id(state), outcome.attachments)
             if outcome.is_error and not outcome.text.startswith(("ERROR:", "MCP TOOL ERROR")):
                 return f"ERROR: {outcome.text}"
             return outcome.text
         return str(outcome)
-
-    def _current_tool_call_id(self, state: State) -> str | None:
-        pending = getattr(state, "pending_tool_calls", None) or ()
-        cursor = getattr(state, "tool_cursor", -1)
-        if 0 <= cursor < len(pending):
-            tc = pending[cursor]
-            if tc._owner is self and tc.result is None:
-                return tc.id
-        for tc in pending:
-            if tc._owner is self and tc.result is None and tc.waiting_op is None:
-                return tc.id
-        return None
 
 
 class MCPVirtualToolRouter:
@@ -3257,7 +3313,17 @@ class MCPVirtualToolRouter:
 class MCPCompletionHandler:
     """Pure Sans-I/O component delivering detached MCP init/tool completions via interrupts."""
 
-    handles = (IoCompleted, IoFailed, IoInterrupted, IoLost, InterruptQueued, TurnSettled, RenderRequested)
+    handles = (
+        IoCompleted,
+        IoFailed,
+        IoInterrupted,
+        IoLost,
+        InterruptQueued,
+        TurnSettled,
+        ReadinessReady,
+        SessionRestored,
+        RenderRequested,
+    )
     optional_reads = {"pending_interrupts", "attachment_store", "tool_schemas"}
     writes = {"pending_interrupts", "attachment_store", "tool_schemas"}
 
@@ -3278,7 +3344,8 @@ class MCPCompletionHandler:
         rt = _mcp_runtime(state, self.catalog)
         if not rt.pending_interrupt_attachments:
             return
-        if getattr(state, "pending_interrupts", None):
+        pending = getattr(state, "pending_interrupts", None) or ()
+        if any("[MCP background result:" in str(item) for item in pending):
             return
         entries = getattr(state, "entries", None) or ()
         if not entries:
@@ -3302,7 +3369,14 @@ class MCPCompletionHandler:
             store.append_user_entry_links(last.index, flat_links)
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
-        if isinstance(event, (InterruptQueued, TurnSettled, RenderRequested)):
+        if isinstance(event, SessionRestored):
+            rt = _mcp_runtime(state, self.catalog)
+            rt.detached_ops.clear()
+            rt.pending_interrupt_attachments.clear()
+            rt.active_call_phase.clear()
+            rt.initialized = False
+            return
+        if isinstance(event, (InterruptQueued, TurnSettled, ReadinessReady, RenderRequested)):
             self._flush_interrupt_attachments(state)
             return
         if isinstance(event, IoCompleted):
@@ -3313,7 +3387,7 @@ class MCPCompletionHandler:
     def _handle_completed(self, event: IoCompleted, state: State, emit: EmitFn) -> None:
         rt = _mcp_runtime(state, self.catalog)
         meta = rt.detached_ops.pop(event.op_id, None)
-        if meta is None:
+        if meta is None or getattr(state, "shutdown", False):
             return
         rt.initialized = True
         tool_name = str(meta.get("tool") or "")
@@ -3545,12 +3619,11 @@ def _parse_int_seconds(
         seconds = Decimal(str(raw))
         if not seconds.is_finite() or seconds != seconds.to_integral_value():
             raise ValueError
-        val = int(seconds)
-        if allow_zero and val == 0:
+        if allow_zero and seconds == 0:
             return 0
-        if not min_s <= val <= max_s:
+        if not min_s <= seconds <= max_s:
             raise ValueError
-        return val
+        return int(seconds)
     except (InvalidOperation, ValueError):
         if allow_zero:
             raise SettingError(

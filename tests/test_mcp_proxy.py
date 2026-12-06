@@ -12,7 +12,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from agent_utils.core.events import InputReceived, IoFailed, IoInterrupted, SessionRestored, TurnSettled
+from agent_utils.core.events import (
+    InputReceived,
+    IoCompleted,
+    IoFailed,
+    IoInterrupted,
+    ReadinessReady,
+    SessionRestored,
+    TurnSettled,
+)
 from agent_utils.core.state import Entry
 from agent_utils.features.interrupts import interrupts_feature
 from agent_utils.runtime.loop import Runtime
@@ -527,6 +535,21 @@ class MCPAttachmentTests(unittest.TestCase):
         self.assertNotIn("chrome_take_screenshot.png", text)
         self.assertNotIn("chrome_take_screenshot_1", text)
 
+    def test_line_wrapped_base64_and_uri_fragment_dot_sanitization(self):
+        mapping = self.registry.virtual_tools["mcp_chrome_take_screenshot"]
+        wrapped = "\n".join(self.png_b64[i : i + 20] for i in range(0, len(self.png_b64), 20))
+        text, atts = mcp._extract_call_result(mapping, {
+            "content": [
+                {"type": "image", "data": wrapped, "mimeType": "image/png"},
+                {"type": "resource", "resource": {"uri": "file:///tmp/pic.png?v=1#top", "mimeType": "image/png", "blob": wrapped}},
+                {"type": "resource", "resource": {"uri": "file:///tmp/..", "mimeType": "image/png", "blob": wrapped}},
+            ]
+        })
+        self.assertEqual(len(atts), 3)
+        self.assertEqual([a.filename for a in atts], [None, "pic.png", None])
+        self.assertIn("[attached resource: pic.png (image/png,", text)
+        self.assertNotIn("pic.png#top", text)
+
 
 class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
     def setUp(self):
@@ -855,6 +878,169 @@ class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
         # Already-spaced fences do not gain duplicate blank lines.
         spaced = "Intro:\n\n```json\n{}\n```"
         self.assertEqual(mcp._ensure_blank_line_before_fences(spaced), spaced)
+        # Fence-first body gets a blank line after the [MCP background result: ...] tag.
+        fence_first = mcp._format_mcp_interrupt("mcp_1 | invoke_mcp(foo)", '```json\n{"a":1}\n```')
+        self.assertTrue(fence_first.startswith('[MCP background result: mcp_1 | invoke_mcp(foo)]\n\n```json\n'))
+        # Inline triple-backtick spans and 4-space/tab indented lines do not invert fence parity.
+        inline_then_fence = "```inline```\nNext:\n```json\n{}\n```"
+        self.assertEqual(
+            mcp._ensure_blank_line_before_fences(inline_then_fence),
+            "```inline```\nNext:\n\n```json\n{}\n```",
+        )
+        indented = "Header:\n    ```not-a-fence\n\t```also-not\nReal:\n```txt\nhi\n```"
+        self.assertEqual(
+            mcp._ensure_blank_line_before_fences(indented),
+            "Header:\n    ```not-a-fence\n\t```also-not\nReal:\n\n```txt\nhi\n```",
+        )
+
+    def test_partial_init_race_and_prepopulated_exec_detach_phase(self):
+        # 1) Fast server already populated catalog via MCPCatalogUpdated while rt.initialized is False;
+        #    calling invoke_mcp / mcp_schema for a slow-server tool still triggers MCPInitRequest.
+        partial = {"mcp_chrome_take_screenshot": self.shot_vtool}
+        session, _ = self._make_sim_session(schema_mode="proxy", batch_deadline_s=1.5, catalog_tools=partial)
+        seen: list[str] = []
+        sim = SimulationRuntime(session)
+        sim.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=0.05, exec_delay=0.05, seen=seen))
+        sim.inject(self._assistant_call("invoke_mcp", {"tool": "mcp_strict_scan", "args": {"target": "/a"}}))
+        sim.run_until_idle()
+        tc = session.state.last_tool_calls[-1]
+        self.assertFalse(tc.error, tc.result)
+        self.assertIn("MCP TOOL RESULT: mcp_strict_scan", tc.result)
+        self.assertEqual(seen, ["MCPInitRequest", "MCPCallToolRequest"])
+
+        # 2) Pre-populated catalog (e.g. after /reload) with rt.initialized=False: slow exec detaches
+        #    with phase='exec' (not 'init') and preserves resolved virtual_name for bare tool calls.
+        session2, _ = self._make_sim_session(
+            schema_mode="proxy", batch_deadline_s=0.5, catalog_tools=self.discovered_catalog
+        )
+        sim2 = SimulationRuntime(session2)
+        sim2.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=0.05, exec_delay=1.2))
+        sim2.inject(self._assistant_call("invoke_mcp", {"tool": "scan", "server": "strict", "args": {"target": "/b"}}))
+        sim2.run_until_idle()
+        tc2 = session2.state.last_tool_calls[-1]
+        self.assertFalse(tc2.error, tc2.result)
+        self.assertIn("still running in the background", tc2.result.lower())
+        self.assertNotIn("initializing", tc2.result.lower())
+        interrupt_entries = [e for e in session2.state.entries if e.system_generated and e.role == "user"]
+        self.assertEqual(len(interrupt_entries), 1)
+        self.assertIn("[MCP background result: mcp_1 | invoke_mcp(mcp_strict_scan)]", interrupt_entries[0].messages[0]["content"])
+
+    def test_multiple_detached_ops_correlate_distinct_invocation_ids(self):
+        session, _ = self._make_sim_session(
+            schema_mode="proxy", batch_deadline_s=0.4, catalog_tools=self.discovered_catalog
+        )
+        mcp._mcp_runtime(session.state, mcp.MCPCatalog()).initialized = True
+        sim = SimulationRuntime(session)
+        sim.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=0.05, exec_delay=1.0))
+        sim.inject(InputReceived(message={
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "tc_a",
+                    "type": "function",
+                    "function": {"name": "invoke_mcp", "arguments": json.dumps({"tool": "mcp_strict_scan", "args": {"target": "/a"}})},
+                },
+                {
+                    "id": "tc_b",
+                    "type": "function",
+                    "function": {"name": "invoke_mcp", "arguments": json.dumps({"tool": "mcp_chrome_take_screenshot", "args": {}})},
+                },
+            ],
+        }))
+        sim.run_until_idle()
+        tcs = session.state.last_tool_calls
+        self.assertEqual(len(tcs), 2)
+        self.assertIn("invocation mcp_1", tcs[0].result)
+        self.assertIn("invocation mcp_2", tcs[1].result)
+        all_interrupt_text = "\n".join(
+            [e.messages[0]["content"] for e in session.state.entries if e.system_generated and e.role == "user"]
+            + list(session.state.pending_interrupts)
+        )
+        self.assertIn("mcp_1 | invoke_mcp(mcp_strict_scan)", all_interrupt_text)
+        self.assertIn("mcp_2 | invoke_mcp(mcp_chrome_take_screenshot)", all_interrupt_text)
+
+    def test_shutdown_suppresses_detached_completion_followup_io_and_attachments(self):
+        png_att = mcp.MCPAttachment(media_type="image/png", data=self.png)
+        session, _ = self._make_sim_session(
+            schema_mode="proxy", batch_deadline_s=0.5, with_attachments=True
+        )
+        session.state.shutdown = True
+        rt = mcp._mcp_runtime(session.state, mcp.MCPCatalog())
+        op_init = session.state.io.submit(mcp.MCPInitRequest(), tag="tool")
+        rt.detached_ops[op_init] = {
+            "tool": "invoke_mcp",
+            "args": {"tool": "mcp_strict_scan", "args": {"target": "/x"}},
+            "phase": "init",
+            "schema_mode": "proxy",
+            "invocation_id": "mcp_1",
+        }
+        effects = session.step(IoCompleted(op_id=op_init, value=mcp.MCPInitResult(catalog=self.discovered_catalog)))
+        self.assertFalse(any(isinstance(getattr(e, "request", None), mcp.MCPCallToolRequest) for e in effects))
+        self.assertEqual(session.state.pending_interrupts, [])
+
+        op_call = session.state.io.submit(
+            mcp.MCPCallToolRequest(virtual_name="mcp_chrome_take_screenshot", arguments={}), tag="tool"
+        )
+        rt.detached_ops[op_call] = {
+            "tool": "invoke_mcp",
+            "args": {"tool": "mcp_chrome_take_screenshot"},
+            "phase": "exec",
+            "schema_mode": "proxy",
+            "invocation_id": "mcp_2",
+        }
+        session.step(IoCompleted(
+            op_id=op_call,
+            value=mcp.MCPCallResult(text="MCP TOOL RESULT: chrome/take_screenshot", attachments=(png_att,)),
+        ))
+        self.assertEqual(session.state.pending_interrupts, [])
+        self.assertEqual(rt.pending_interrupt_attachments, [])
+        store = getattr(session.state, "attachment_store", None)
+        self.assertEqual(store.linked_attachments() if store is not None else [], [])
+
+    def test_readiness_ready_flushes_attachments_and_session_restored_clears_ephemeral(self):
+        png_att = mcp.MCPAttachment(media_type="image/png", data=self.png)
+        session, _ = self._make_sim_session(
+            schema_mode="proxy", batch_deadline_s=0.5, with_attachments=True, catalog_tools=self.discovered_catalog
+        )
+        session.state.entries.append(Entry(messages=[{"role": "assistant", "content": "init"}], index=0, step=1))
+        session.state.readiness.hold("boot")
+        rt = mcp._mcp_runtime(session.state, mcp.MCPCatalog())
+        rt.initialized = True
+        op_call = session.state.io.submit(
+            mcp.MCPCallToolRequest(virtual_name="mcp_chrome_take_screenshot", arguments={}), tag="tool"
+        )
+        rt.detached_ops[op_call] = {
+            "tool": "invoke_mcp",
+            "args": {"tool": "mcp_chrome_take_screenshot"},
+            "virtual_name": "mcp_chrome_take_screenshot",
+            "phase": "exec",
+            "schema_mode": "proxy",
+            "invocation_id": "mcp_1",
+        }
+        session.step(IoCompleted(
+            op_id=op_call,
+            value=mcp.MCPCallResult(text="MCP TOOL RESULT: chrome/take_screenshot", attachments=(png_att,)),
+        ))
+        self.assertEqual(len(rt.pending_interrupt_attachments), 1)
+        # Delivering on ReadinessReady immediately flushes attachments onto the interrupt entry.
+        session.state.readiness.release("boot")
+        session.step(ReadinessReady())
+        self.assertEqual(rt.pending_interrupt_attachments, [])
+        interrupt_entry = session.state.entries[-1]
+        self.assertTrue(interrupt_entry.system_generated)
+        self.assertEqual(len(session.state.attachment_store.user_attachments(interrupt_entry.index)), 1)
+
+        # SessionRestored clears stale ephemeral runtime fields.
+        rt.detached_ops["stale"] = {"tool": "mcp_status"}
+        rt.pending_interrupt_attachments.append([{"ref": "x"}])
+        rt.active_call_phase["tc"] = ("init", None)
+        rt.initialized = True
+        session.step(SessionRestored())
+        self.assertEqual(rt.detached_ops, {})
+        self.assertEqual(rt.pending_interrupt_attachments, [])
+        self.assertEqual(rt.active_call_phase, {})
+        self.assertFalse(rt.initialized)
 
 
 if __name__ == "__main__":

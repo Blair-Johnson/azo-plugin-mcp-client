@@ -194,15 +194,23 @@ class SettingsTests(unittest.TestCase):
 
     def test_fractional_seconds_and_persist_failure_rollback(self):
         self.path.write_text(
-            '{"mcpServers":{"test":{"command":"unused","timeout":1.5}}}',
+            '{"discovery_interval_seconds":15.5,"mcpServers":{"test":{"command":"unused","timeout":1.5},"huge":{"command":"unused","timeout":"1e100000000"}}}',
             encoding="utf-8",
         )
         session, _ = build_settings_session()
         listing = dispatch_settings(session, action="list")
         mcp_rows = [r for r in listing["settings"] if r["key"].startswith("mcp.")]
-        row = next(r for r in mcp_rows if r["key"].endswith(".timeout_seconds"))
-        self.assertIsNone(row["value"])
-        self.assertTrue(row["error"])
+        timeout_rows = [r for r in mcp_rows if r["key"].endswith(".timeout_seconds")]
+        self.assertEqual(len(timeout_rows), 2)
+        for row in timeout_rows:
+            self.assertIsNone(row["value"])
+            self.assertTrue(row["error"])
+        interval_row = next(r for r in mcp_rows if r["key"] == "mcp.discovery_interval_seconds")
+        self.assertIsNone(interval_row["value"])
+        self.assertTrue(interval_row["error"])
+        # Boundary values for discovery_interval_seconds: 9 and 3601 rejected; 10 and 3600 accepted.
+        self.assertFalse(edit(session, listing, "discovery_interval_seconds", 9)["ok"])
+        self.assertFalse(edit(session, listing, "discovery_interval_seconds", 3601)["ok"])
 
         before = self.path.read_bytes()
         failed = edit(
