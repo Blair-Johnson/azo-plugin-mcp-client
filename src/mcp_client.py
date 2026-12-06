@@ -47,6 +47,8 @@ runtime. YAML configs are supported opportunistically when PyYAML is already
 installed by agent-zoo, but JSON configs require no optional imports.
 """
 
+import base64
+import binascii
 from collections import deque
 from collections.abc import Callable, Iterable
 import copy
@@ -56,6 +58,7 @@ import hashlib
 import json
 import logging
 import math
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -1670,25 +1673,31 @@ class MCPClientRegistry:
             }
 
     def call_virtual_tool(self, virtual_name: str, arguments: dict[str, Any]) -> str:
+        text, _ = self.call_virtual_tool_with_attachments(virtual_name, arguments)
+        return text
+
+    def call_virtual_tool_with_attachments(
+        self, virtual_name: str, arguments: dict[str, Any]
+    ) -> tuple[str, tuple["MCPAttachment", ...]]:
         with self._lock:
             if self._closed:
-                return "ERROR: MCP client registry is closed."
+                return "ERROR: MCP client registry is closed.", ()
             mapping = self._virtual_tools.get(virtual_name)
             if mapping is None:
-                return f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run search_mcp and mcp_status."
+                return f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run search_mcp and mcp_status.", ()
             cfg = self._servers.get(mapping.server_name)
             if cfg is None or not cfg.enabled:
-                return f"ERROR: MCP server {mapping.server_name!r} is no longer configured or enabled."
+                return f"ERROR: MCP server {mapping.server_name!r} is no longer configured or enabled.", ()
             client = self._clients.get(mapping.server_name)
             if client is None:
                 client = self._make_client(cfg)
                 self._clients[mapping.server_name] = client
         try:
             result = client.call_tool(mapping.tool_name, arguments or {})
-            return _format_call_result(mapping, result)
+            return _extract_call_result(mapping, result)
         except Exception as exc:
             client.last_error = str(exc)
-            return f"ERROR: MCP tool {mapping.server_name}/{mapping.tool_name} failed: {exc}"
+            return f"ERROR: MCP tool {mapping.server_name}/{mapping.tool_name} failed: {exc}", ()
 
     def status_text(self, enabled: Iterable[str] | None = None) -> str:
         self._load_config(force=False)
@@ -1783,9 +1792,142 @@ def _format_search_result(result: dict[str, Any], enabled: set[str]) -> str:
     return "\n".join(lines)
 
 
-def _format_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> str:
+_STANDARD_MIME_RE = re.compile(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+\Z")
+_DEFAULT_MAX_ATTACHMENTS = 8
+_DEFAULT_MAX_ATTACHMENT_BYTES_EACH = 10 * 1024 * 1024
+_DEFAULT_MAX_ATTACHMENT_BYTES_TOTAL = 20 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class MCPAttachment:
+    """Validated binary attachment decoded from an MCP tool result."""
+
+    media_type: str
+    data: bytes
+    filename: str
+    source_path: str = ""
+
+
+def _attachment_limits() -> tuple[int, int, int]:
+    try:
+        from agent_zoo.features.attachments.validation import (
+            MAX_USER_ATTACHMENT_BYTES_EACH,
+            MAX_USER_ATTACHMENT_BYTES_TOTAL,
+            MAX_USER_ATTACHMENTS,
+        )
+        return int(MAX_USER_ATTACHMENTS), int(MAX_USER_ATTACHMENT_BYTES_EACH), int(MAX_USER_ATTACHMENT_BYTES_TOTAL)
+    except Exception:
+        return _DEFAULT_MAX_ATTACHMENTS, _DEFAULT_MAX_ATTACHMENT_BYTES_EACH, _DEFAULT_MAX_ATTACHMENT_BYTES_TOTAL
+
+
+def _normalize_mcp_mime(raw: Any) -> str:
+    mt = str(raw or "").split(";", 1)[0].strip().lower()
+    return "image/jpeg" if mt == "image/jpg" else mt
+
+
+def _guess_mime_extension(mime: str) -> str:
+    if mime == "image/jpeg":
+        return ".jpg"
+    if mime == "image/webp":
+        return ".webp"
+    return mimetypes.guess_extension(mime, strict=False) or ""
+
+
+def _decode_mcp_attachment(
+    raw_data: Any,
+    raw_mime: Any,
+    *,
+    default_stem: str,
+    source_uri: str = "",
+) -> tuple[MCPAttachment | None, str]:
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        return None, "missing base64 payload"
+    b64 = raw_data.strip()
+    mime = _normalize_mcp_mime(raw_mime)
+    if b64.startswith("data:") and ";base64," in b64[:128]:
+        header, b64 = b64.split(";base64,", 1)
+        if not mime or mime.endswith("/*"):
+            mime = _normalize_mcp_mime(header[5:])
+    _, max_each, _ = _attachment_limits()
+    if len(b64) > (max_each * 4 // 3) + 64:
+        return None, f"payload exceeds {max_each:,}-byte attachment limit"
+    try:
+        raw_bytes = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError):
+        return None, "invalid base64 data"
+    if not raw_bytes:
+        return None, "empty payload"
+    if len(raw_bytes) > max_each:
+        return None, f"payload ({len(raw_bytes):,} bytes) exceeds {max_each:,}-byte limit"
+
+    try:
+        from agent_zoo.features.attachments.validation import (
+            NATIVE_BLOB_MEDIA_TYPES,
+            sniff_media_type,
+            validate_tool_blob_data,
+        )
+    except Exception:
+        sniff_media_type = None
+        validate_tool_blob_data = None
+        NATIVE_BLOB_MEDIA_TYPES = ()
+
+    sniffed = sniff_media_type(raw_bytes) if callable(sniff_media_type) else None
+    if not mime or mime.endswith("/*") or mime == "application/octet-stream":
+        if sniffed:
+            mime = sniffed
+        elif source_uri:
+            guessed = _normalize_mcp_mime(mimetypes.guess_type(source_uri)[0])
+            if guessed:
+                mime = guessed
+    elif sniffed in NATIVE_BLOB_MEDIA_TYPES and mime in NATIVE_BLOB_MEDIA_TYPES and mime != sniffed:
+        # Servers occasionally mislabel PNG/JPEG/WebP screenshots; prefer sniffed native image type.
+        mime = sniffed
+
+    if not mime or mime == "application/octet-stream" or not _STANDARD_MIME_RE.match(mime):
+        return None, f"unsupported or missing media type {mime or 'unknown'!r}"
+
+    ext = _guess_mime_extension(mime)
+    base = ""
+    if source_uri:
+        candidate = source_uri.rsplit("/", 1)[-1].split("?", 1)[0].strip()
+        if candidate and "/" not in candidate and "\\" not in candidate and "\x00" not in candidate:
+            base = candidate[:120]
+    filename = base or f"{_clean_token(default_stem)[:80]}{ext}"
+    if callable(validate_tool_blob_data) and mime in NATIVE_BLOB_MEDIA_TYPES:
+        try:
+            validate_tool_blob_data(mime, raw_bytes, filename)
+        except ValueError as exc:
+            return None, str(exc)
+    return MCPAttachment(media_type=mime, data=raw_bytes, filename=filename, source_path=source_uri), ""
+
+
+def _extract_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> tuple[str, tuple[MCPAttachment, ...]]:
     prefix = "MCP TOOL ERROR" if result.get("isError") else "MCP TOOL RESULT"
     lines = [f"{prefix}: {mapping.server_name}/{mapping.tool_name}"]
+    attachments: list[MCPAttachment] = []
+    max_count, _, max_total = _attachment_limits()
+    used_bytes = 0
+
+    def _try_attach(kind: str, raw_data: Any, raw_mime: Any, index: int, uri: str = "") -> str:
+        nonlocal used_bytes
+        if len(attachments) >= max_count:
+            return f"[{kind} omitted: exceeds {max_count}-attachment limit per tool call]"
+        att, reason = _decode_mcp_attachment(
+            raw_data,
+            raw_mime,
+            default_stem=f"{mapping.server_name}_{mapping.tool_name}_{index}",
+            source_uri=uri,
+        )
+        if att is None:
+            mime_note = f"; mimeType={raw_mime}" if raw_mime else ""
+            uri_note = f"; uri={uri}" if uri else ""
+            return f"[{kind} omitted: {reason}{mime_note}{uri_note}]"
+        if used_bytes + len(att.data) > max_total:
+            return f"[{kind} omitted: total attachments exceed {max_total:,}-byte limit]"
+        attachments.append(att)
+        used_bytes += len(att.data)
+        uri_note = f", uri={uri}" if uri else ""
+        return f"[attached {kind}: {att.filename} ({att.media_type}, {len(att.data):,} bytes{uri_note})]"
 
     structured = result.get("structuredContent")
     content = result.get("content")
@@ -1798,13 +1940,23 @@ def _format_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> str:
             if block_type == "text":
                 lines.append(str(block.get("text") or ""))
             elif block_type == "image":
-                mime = block.get("mimeType") or "image/*"
-                lines.append(f"[image content omitted from text result; mimeType={mime}]")
+                lines.append(_try_attach("image", block.get("data"), block.get("mimeType"), index))
             elif block_type == "audio":
-                mime = block.get("mimeType") or "audio/*"
-                lines.append(f"[audio content omitted from text result; mimeType={mime}]")
+                lines.append(_try_attach("audio", block.get("data"), block.get("mimeType"), index))
             elif block_type == "resource":
-                lines.append("[resource content]\n" + _json_dump(block.get("resource", block)))
+                res = block.get("resource", block)
+                if isinstance(res, dict) and isinstance(res.get("blob"), str):
+                    lines.append(
+                        _try_attach(
+                            "resource",
+                            res.get("blob"),
+                            res.get("mimeType"),
+                            index,
+                            uri=str(res.get("uri") or ""),
+                        )
+                    )
+                else:
+                    lines.append("[resource content]\n" + _json_dump(res))
             else:
                 lines.append(_json_dump(block))
     if structured is not None:
@@ -1812,7 +1964,12 @@ def _format_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> str:
     if not isinstance(content, list) or not content:
         if structured is None:
             lines.append(_json_dump(result))
-    return "\n".join(line for line in lines if line is not None)
+    return "\n".join(line for line in lines if line is not None), tuple(attachments)
+
+
+def _format_call_result(mapping: MCPVirtualTool, result: dict[str, Any]) -> str:
+    text, _ = _extract_call_result(mapping, result)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -1880,6 +2037,7 @@ class MCPCallResult:
     text: str
     is_error: bool = False
     catalog: dict[str, MCPVirtualTool] | None = None
+    attachments: tuple[MCPAttachment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2002,10 +2160,17 @@ class MCPClientDriver(ThreadPoolDriver):
             self.registry.begin_polling(immediate=bool(req.server))
             return MCPSearchResult(result=result, catalog=self.registry.virtual_tools)
         if isinstance(req, MCPCallToolRequest):
-            text = self.registry.call_virtual_tool(req.virtual_name, dict(req.arguments))
+            text, attachments = self.registry.call_virtual_tool_with_attachments(
+                req.virtual_name, dict(req.arguments)
+            )
             is_error = text.startswith(("ERROR:", "MCP TOOL ERROR"))
             self.registry.begin_polling(immediate=False)
-            return MCPCallResult(text=text, is_error=is_error, catalog=self.registry.virtual_tools)
+            return MCPCallResult(
+                text=text,
+                is_error=is_error,
+                catalog=self.registry.virtual_tools,
+                attachments=attachments,
+            )
         if isinstance(req, MCPSyncCatalogRequest):
             if req.force:
                 self.registry._load_config(force=True)
@@ -2287,6 +2452,11 @@ def _resolve_invoke_target(
     catalog: MCPCatalog, tool: str, server: str | None
 ) -> tuple[MCPVirtualTool | None, str]:
     """Resolve an ``invoke_mcp`` target by exact virtual name or bare tool name + optional server."""
+    if tool in _RESERVED_CONTROL_NAMES:
+        return None, (
+            f"ERROR: {tool!r} is a direct top-level tool, not an MCP server endpoint. "
+            f"Call {tool}(...) directly instead of passing it to invoke_mcp."
+        )
     vtools = catalog.virtual_tools
     server_key = _clean_token(server) if server is not None else None
     vtool = vtools.get(tool)
@@ -2545,11 +2715,53 @@ class MCPSchemaTool(_MCPBaseTool):
         return "\n\n".join(blocks)
 
 
+def _link_mcp_attachments(
+    state: State, tool_call_id: str | None, attachments: tuple[MCPAttachment, ...]
+) -> None:
+    """Store decoded MCP binary attachments in ``state.attachment_store`` for native model rendering."""
+    if not attachments or not tool_call_id:
+        return
+    try:
+        from agent_zoo.features.attachments.store import AttachmentStore
+    except Exception:
+        return
+    store = getattr(state, "attachment_store", None)
+    if not isinstance(store, AttachmentStore):
+        store = AttachmentStore()
+        state.attachment_store = store
+    entry = next(
+        (
+            e
+            for e in reversed(getattr(state, "entries", None) or ())
+            if any(getattr(tc, "id", None) == tool_call_id for tc in (getattr(e, "tool_calls", None) or ()))
+        ),
+        None,
+    )
+    if entry is None:
+        return
+    links: list[dict[str, Any]] = []
+    for att in attachments:
+        ref = store.put_bytes(
+            att.data,
+            media_type=att.media_type,
+            filename=att.filename,
+            source_path=att.source_path or None,
+        )
+        links.append({
+            "ref": ref,
+            "media_type": att.media_type,
+            "filename": att.filename,
+            "source_path": att.source_path or None,
+        })
+    store.link_tool_result(entry.index, tool_call_id, links)
+
+
 class InvokeMCPTool(_MCPBaseTool):
     """Invoke one MCP endpoint through a single stable proxy tool (proxy mode)."""
 
     name = "invoke_mcp"
-    writes: set[str] = set()
+    optional_reads = {"tool_schemas", "attachment_store"}
+    writes: set[str] = {"attachment_store"}
     description = (
         "Invoke one MCP endpoint through a stable proxy. Pass an exact name from search_mcp "
         "(or a bare tool name with optional 'server') and a JSON object of arguments. "
@@ -2604,10 +2816,25 @@ class InvokeMCPTool(_MCPBaseTool):
         if isinstance(outcome, MCPCallResult):
             if outcome.catalog is not None:
                 _update_catalog(state, self.catalog, outcome.catalog)
+            if outcome.attachments:
+                tc_id = self._current_tool_call_id(state)
+                _link_mcp_attachments(state, tc_id, outcome.attachments)
             if outcome.is_error and not outcome.text.startswith(("ERROR:", "MCP TOOL ERROR")):
                 return f"ERROR: {outcome.text}"
             return outcome.text
         return str(outcome)
+
+    def _current_tool_call_id(self, state: State) -> str | None:
+        pending = getattr(state, "pending_tool_calls", None) or ()
+        cursor = getattr(state, "tool_cursor", -1)
+        if 0 <= cursor < len(pending):
+            tc = pending[cursor]
+            if tc._owner is self and tc.result is None:
+                return tc.id
+        for tc in pending:
+            if tc._owner is self and tc.result is None and tc.waiting_op is None:
+                return tc.id
+        return None
 
     def _diagnose(
         self,
@@ -2642,8 +2869,8 @@ class MCPVirtualToolRouter:
     handles = (RunToolCall, IoCompleted, IoFailed, IoInterrupted)
     io_tag = "tool"
     reads = {"pending_tool_calls"}
-    optional_reads = {"tool_schemas"}
-    writes = {"tool_schemas"}
+    optional_reads = {"tool_schemas", "attachment_store"}
+    writes = {"tool_schemas", "attachment_store"}
 
     def __init__(self, catalog: MCPCatalog | None = None) -> None:
         self.catalog = catalog if catalog is not None else MCPCatalog()
@@ -2713,6 +2940,8 @@ class MCPVirtualToolRouter:
                 if val.catalog is not None:
                     cat = _update_catalog(state, self.catalog, val.catalog)
                     _publish_virtual_schemas(state, cat)
+                if val.attachments:
+                    _link_mcp_attachments(state, tc.id, val.attachments)
                 text = val.text
                 is_error = bool(val.is_error or text.startswith(("ERROR:", "MCP TOOL ERROR")))
             else:

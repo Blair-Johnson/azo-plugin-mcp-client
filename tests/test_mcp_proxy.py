@@ -1,10 +1,13 @@
 """Proxy-mode (frozen tool surface) tests for the MCP client plugin."""
 from __future__ import annotations
 
+import base64
 import json
 import random
+import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -129,6 +132,9 @@ class ProxySurfaceTests(unittest.TestCase):
         unk = self._call("invoke_mcp", tool="mcp_nope")
         self.assertTrue(unk.error)
         self.assertIn("search_mcp", unk.result)
+        ctrl = self._call("invoke_mcp", tool="search_mcp")
+        self.assertTrue(ctrl.error)
+        self.assertIn("direct top-level tool", ctrl.result)
         self.assertTrue(self._call("invoke_mcp", tool="").error)
         self.assertTrue(self._call("invoke_mcp", tool="mcp_rea_inspect", args=["bad"]).error)
 
@@ -337,6 +343,169 @@ class ProxyDurabilityAndDstTests(unittest.TestCase):
         }
         with self.assertRaises(AssertionError):
             mcp.check_invariants(self.session)
+
+
+def _tiny_png_bytes() -> bytes:
+    """Build a valid 1x1 RGB PNG in pure stdlib."""
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    raw = b"\x00\xff\x00\x00"  # filter=0, 1 red pixel
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+
+
+class MCPAttachmentTests(unittest.TestCase):
+    def setUp(self):
+        self.png = _tiny_png_bytes()
+        self.png_b64 = base64.b64encode(self.png).decode("ascii")
+        self.registry = mcp.MCPClientRegistry()
+        self.registry._load_config = Mock()
+        self.registry._servers = {"chrome": mcp.MCPServerConfig(name="chrome", command="unused")}
+        self.registry._clients = {"chrome": Mock(tools_dirty=False)}
+        self.registry._clients["chrome"].is_running.return_value = True
+        self.registry._schedule_discovery = Mock()
+        self.registry._wait_for_discovery = Mock()
+        self.registry._install_virtual_tools("chrome", [tool("take_screenshot", "Capture viewport")])
+        self.addCleanup(self.registry.close_all)
+
+    def _vision_config(self) -> dict:
+        return {
+            "llm": {
+                "default_model": "vision-local",
+                "models": {
+                    "vision-local": {
+                        "harness": {
+                            "api": "completions",
+                            "capabilities": {"blob_media_types": ["image/png", "image/jpeg", "image/webp", "image/gif"]},
+                        },
+                        "openai": {"request": {"model": "vision-local"}},
+                    }
+                },
+            }
+        }
+
+    def test_proxy_invoke_attaches_image_and_renders_to_provider_messages(self):
+        from agent_zoo.features.attachments import attachments_feature
+        from agent_zoo.llm.providers.common import _hoist_completions_tool_media
+
+        cfg = self._vision_config()
+        session, _, driver = build_mcp_session(
+            self.registry,
+            schema_mode="proxy",
+            extra_features=[attachments_feature(cfg)],
+        )
+        session.state.active_model = "vision-local"
+        self.registry._clients["chrome"].call_tool.return_value = {
+            "content": [
+                {"type": "text", "text": "Took a screenshot of the current viewport."},
+                {"type": "image", "data": self.png_b64, "mimeType": "image/png"},
+            ]
+        }
+
+        res = run_tool_call(session, driver, "invoke_mcp", tool="mcp_chrome_take_screenshot", args={})
+        self.assertFalse(res.error, res.result)
+        self.assertIn("attached image:", res.result)
+        self.assertNotIn("omitted", res.result)
+        self.assertNotIn(self.png_b64, res.result)
+
+        session.render()
+        tool_msgs = [m for m in session.state.rendered_messages if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIsInstance(tool_msgs[0]["content"], list)
+        img_parts = [p for p in tool_msgs[0]["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
+        self.assertEqual(len(img_parts), 1)
+        self.assertTrue(img_parts[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+        # Strict Chat Completions hoisting keeps role=tool text-only and appends a user carrier.
+        hoisted = _hoist_completions_tool_media(session.state.rendered_messages)
+        self.assertEqual(hoisted[-1]["role"], "user")
+        self.assertTrue(any(p.get("type") == "image_url" for p in hoisted[-1]["content"]))
+
+    def test_native_router_attaches_embedded_binary_resource(self):
+        from agent_zoo.features.attachments import attachments_feature
+
+        cfg = self._vision_config()
+        session, _, driver = build_mcp_session(
+            self.registry,
+            schema_mode="native",
+            extra_features=[attachments_feature(cfg)],
+        )
+        session.state.active_model = "vision-local"
+        run_tool_call(session, driver, "enable_mcp_tool", tool=["mcp_chrome_take_screenshot"])
+        self.registry._clients["chrome"].call_tool.return_value = {
+            "content": [
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/viewport.png",
+                        "mimeType": "image/png",
+                        "blob": f"data:image/png;base64,{self.png_b64}",
+                    },
+                }
+            ]
+        }
+        res = run_tool_call(session, driver, "mcp_chrome_take_screenshot")
+        self.assertFalse(res.error, res.result)
+        self.assertIn("attached resource: viewport.png (image/png", res.result)
+        self.assertNotIn(self.png_b64, res.result)
+        session.render()
+        tool_msgs = [m for m in session.state.rendered_messages if m.get("role") == "tool"]
+        self.assertTrue(
+            any(
+                isinstance(m.get("content"), list)
+                and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+                for m in tool_msgs
+            )
+        )
+
+    def test_audio_and_video_mime_types_are_stored_in_attachment_store(self):
+        from agent_zoo.features.attachments import attachments_feature
+
+        session, _, driver = build_mcp_session(
+            self.registry,
+            schema_mode="proxy",
+            extra_features=[attachments_feature(self._vision_config())],
+        )
+        wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt "
+        mp4_bytes = b"\x00\x00\x00\x18ftypmp42"
+        wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+        mp4_b64 = base64.b64encode(mp4_bytes).decode("ascii")
+        self.registry._clients["chrome"].call_tool.return_value = {
+            "content": [
+                {"type": "audio", "data": wav_b64, "mimeType": "audio/wav"},
+                {"type": "resource", "resource": {"uri": "file:///clip.mp4", "mimeType": "video/mp4", "blob": mp4_b64}},
+            ]
+        }
+        res = run_tool_call(session, driver, "invoke_mcp", tool="mcp_chrome_take_screenshot", args={})
+        self.assertFalse(res.error, res.result)
+        self.assertIn("attached audio:", res.result)
+        self.assertIn("(audio/wav", res.result)
+        self.assertIn("attached resource: clip.mp4 (video/mp4", res.result)
+        self.assertNotIn(wav_b64, res.result)
+        self.assertNotIn(mp4_b64, res.result)
+        store = session.state.attachment_store
+        linked = store.linked_attachments()
+        self.assertEqual([a["media_type"] for a in linked], ["audio/wav", "video/mp4"])
+        self.assertEqual(store.get_blob(linked[0]["ref"]).data, wav_bytes)
+        self.assertEqual(store.get_blob(linked[1]["ref"]).data, mp4_bytes)
+
+    def test_invalid_or_unsupported_binary_blocks_degrade_safely_without_dumping_b64(self):
+        mapping = self.registry.virtual_tools["mcp_chrome_take_screenshot"]
+        fake_b64 = base64.b64encode(b"not-a-valid-png-payload").decode("ascii")
+        text, atts = mcp._extract_call_result(mapping, {
+            "content": [
+                {"type": "image", "data": "!!!not-base64!!!", "mimeType": "image/png"},
+                {"type": "image", "data": fake_b64, "mimeType": "image/png"},
+                {"type": "resource", "resource": {"uri": "file:///a.bin", "mimeType": "application/octet-stream", "blob": fake_b64}},
+            ]
+        })
+        self.assertEqual(atts, ())
+        self.assertIn("invalid base64", text)
+        self.assertIn("not a valid image/png", text)
+        self.assertIn("unsupported or missing media type", text)
+        self.assertNotIn(fake_b64, text)
 
 
 if __name__ == "__main__":
