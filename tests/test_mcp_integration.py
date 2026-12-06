@@ -54,25 +54,25 @@ class IntegrationTests(unittest.TestCase):
                 assert driver is not None
                 with Runtime(session, drivers=[driver]) as rt:
                     session.render()
-                    self.assertEqual(len(session.state.tool_schemas), 4)
+                    self.assertEqual(len(session.state.tool_schemas), 3)
 
-                    refreshed = _runtime_call(rt, session, "mcp_refresh", wait_seconds=5)
-                    self.assertFalse(refreshed.error, refreshed.result)
+                    refreshed = registry.refresh(wait_seconds=5)
+                    self.assertFalse(refreshed.startswith("ERROR"), refreshed)
                     self.assertEqual(registry._clients["fake"].protocol_era, era)
                     self.assertEqual(len(registry.virtual_tools), 2)
-                    self.assertEqual(len(session.state.tool_schemas), 4)
+                    self.assertEqual(len(session.state.tool_schemas), 3)
 
                     found = _runtime_call(rt, session, "search_mcp", query="first")
                     self.assertFalse(found.error, found.result)
                     self.assertEqual(found.result, "mcp_fake_first — MCP tool first from server fake")
-                    self.assertEqual(len(session.state.tool_schemas), 4)
+                    self.assertEqual(len(session.state.tool_schemas), 3)
 
                     disabled_call = _runtime_call(rt, session, "mcp_fake_first")
                     self.assertTrue(disabled_call.error)
 
                     enabled = _runtime_call(rt, session, "enable_mcp_tool", tool=["mcp_fake_first"])
                     self.assertFalse(enabled.error, enabled.result)
-                    self.assertEqual(len(session.state.tool_schemas), 5)
+                    self.assertEqual(len(session.state.tool_schemas), 4)
                     self.assertNotIn("mcp_fake_second", session.state.tool_schemas)
 
                     result = _runtime_call(rt, session, "mcp_fake_first", example=42)

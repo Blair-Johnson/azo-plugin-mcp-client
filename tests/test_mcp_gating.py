@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -39,6 +40,7 @@ def build_mcp_session(
     catalog: mcp.MCPCatalog | None = None,
     extra_features: list[Feature] | None = None,
     batch_deadline_s: float | None = None,
+    schema_mode: str = "native",
 ) -> tuple[Session, mcp.MCPCatalog, mcp.MCPClientDriver | None]:
     shared_catalog = catalog if catalog is not None else mcp.MCPCatalog(
         registry.virtual_tools if registry is not None else None
@@ -51,6 +53,7 @@ def build_mcp_session(
                 catalog=shared_catalog,
                 registry=registry,
                 include_driver=registry is not None,
+                schema_mode=schema_mode,
             )
         )
     )
@@ -143,7 +146,7 @@ class GatingTests(unittest.TestCase):
         self.session.render()
         self.assertEqual(
             set(self.session.state.tool_schemas),
-            {"mcp_status", "mcp_refresh", "search_mcp", "enable_mcp_tool"},
+            {"mcp_status", "search_mcp", "enable_mcp_tool"},
         )
         self.assertNotIn("SCHEMA_SENTINEL", json.dumps(self.session.state.tool_schemas))
 
@@ -297,15 +300,11 @@ class GatingTests(unittest.TestCase):
         self.assertIn("unrelated", state.tool_schemas)
         self.assertEqual(state.durable("mcp_client", mcp.MCPClientState).enabled_tools, [])
 
-    def test_refresh_never_enables_new_tools_and_removes_old_schemas(self):
+    def test_catalog_update_never_enables_new_tools_and_removes_old_schemas(self):
         self._call("enable_mcp_tool", tool=["mcp_rea_inspect"])
-
-        def refresh(**kwargs):
-            self.registry._install_virtual_tools("rea", [tool("new_endpoint")])
-            return "MCP STATUS"
-
-        self.registry.refresh = refresh
-        self.assertFalse(self._call("mcp_refresh").error)
+        self.registry._install_virtual_tools("rea", [tool("new_endpoint")])
+        result = self._call("search_mcp", query="new_endpoint")
+        self.assertFalse(result.error, result.result)
         self.assertNotIn("mcp_rea_inspect", self.session.state.tool_schemas)
         self.assertNotIn("mcp_rea_new_endpoint", self.session.state.tool_schemas)
 
@@ -470,13 +469,13 @@ class GatingTests(unittest.TestCase):
         restored.render()
         self.assertEqual(self._enabled(restored), ["mcp_rea_inspect"])
         self.assertNotIn("mcp_rea_inspect", restored.state.tool_schemas)
-        self.assertEqual(len(restored.tool_schemas), 4)
+        self.assertEqual(len(restored.tool_schemas), 3)
 
         restored.step(mcp.MCPCatalogUpdated(catalog=self.registry.virtual_tools))
         restored.render()
         self.assertIn("mcp_rea_inspect", restored.state.tool_schemas)
         self.assertNotIn("mcp_rea_analyze", restored.state.tool_schemas)
-        self.assertEqual(len(restored.tool_schemas), 5)
+        self.assertEqual(len(restored.tool_schemas), 4)
 
     def test_driver_quiesce_and_router_io_interrupted_and_sans_io_guard(self):
         import threading
@@ -640,16 +639,42 @@ class GatingTests(unittest.TestCase):
             include_plugins=False,
             include_llm_drivers=False,
         )
-        mcp.register_features(builder, config={})
+        missing = Path(tempfile.gettempdir()) / "azo_mcp_gating_test_missing_config.json"
+        with patch.object(mcp, "_default_config_path", lambda: missing):
+            mcp.register_features(builder, config={})
         pipeline = builder.build()
         drivers = builder.build_drivers(config={})
         session.pipeline = pipeline
         session.ensure_initialized()
         session.render()
-        for tool_name in ("mcp_status", "mcp_refresh", "search_mcp", "enable_mcp_tool"):
+        for tool_name in ("mcp_status", "search_mcp", "mcp_schema", "invoke_mcp"):
             self.assertIn(tool_name, session.state.tool_schemas)
             self.assertTrue(session.state.tool_schemas[tool_name]["available"])
+        self.assertNotIn("enable_mcp_tool", session.state.tool_schemas)
         self.assertTrue(any(isinstance(d, mcp.MCPClientDriver) for d in drivers))
+        for d in drivers:
+            if isinstance(d, mcp.MCPClientDriver):
+                d.close()
+
+    def test_register_features_native_mode_via_config(self):
+        from agent_zoo.pipelines.default import build_default_builder
+
+        session = Session()
+        builder = build_default_builder(
+            session,
+            config={},
+            include_plugins=False,
+            include_llm_drivers=False,
+        )
+        mcp.register_features(builder, config={"mcp": {"schema_mode": "native"}})
+        pipeline = builder.build()
+        drivers = builder.build_drivers(config={})
+        session.pipeline = pipeline
+        session.ensure_initialized()
+        session.render()
+        self.assertIn("enable_mcp_tool", session.state.tool_schemas)
+        self.assertNotIn("invoke_mcp", session.state.tool_schemas)
+        self.assertNotIn("mcp_schema", session.state.tool_schemas)
         for d in drivers:
             if isinstance(d, mcp.MCPClientDriver):
                 d.close()

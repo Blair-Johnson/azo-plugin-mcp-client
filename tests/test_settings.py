@@ -136,11 +136,11 @@ class SettingsTests(unittest.TestCase):
                 listing = dispatch_settings(session, action="list")
                 self.assertTrue(listing["ok"])
                 mcp_rows = [r for r in listing["settings"] if r["key"].startswith("mcp.")]
-                self.assertEqual(len(mcp_rows), 2)
+                self.assertEqual(len(mcp_rows), 3)
                 self.assertEqual({row["kind"] for row in mcp_rows}, {"bool", "int"})
                 self.assertTrue(all(row["apply"] == "live" for row in mcp_rows))
                 self.assertNotIn("secret", json.dumps(listing))
-                self.assertEqual({row["value"] for row in mcp_rows}, {False, 1125})
+                self.assertEqual({row["value"] for row in mcp_rows}, {False, 1125, 120000})
 
                 res1 = edit(session, listing, "enabled", True)
                 self.assertTrue(res1["ok"], res1)
@@ -155,7 +155,7 @@ class SettingsTests(unittest.TestCase):
                 session2, _ = build_settings_session()
                 listing2 = dispatch_settings(session2, action="list")
                 mcp_rows2 = [r for r in listing2["settings"] if r["key"].startswith("mcp.")]
-                self.assertEqual({r["value"] for r in mcp_rows2}, {True, 2251})
+                self.assertEqual({r["value"] for r in mcp_rows2}, {True, 2251, 120000})
 
                 # Invalid values are rejected without emitting StoreUpdate.
                 self.assertFalse(edit(session2, listing2, "enabled", 1)["ok"])
@@ -167,7 +167,7 @@ class SettingsTests(unittest.TestCase):
         session, _ = build_settings_session()
         listing = dispatch_settings(session, action="list")
         mcp_rows = [r for r in listing["settings"] if r["key"].startswith("mcp.")]
-        self.assertEqual({r["value"] for r in mcp_rows}, {True, 15000})
+        self.assertEqual({r["value"] for r in mcp_rows}, {True, 15000, 120000})
 
         res = edit(session, listing, "enabled", False)
         self.assertTrue(res["ok"])

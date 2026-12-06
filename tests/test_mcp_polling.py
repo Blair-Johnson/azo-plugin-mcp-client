@@ -1,0 +1,196 @@
+"""Tests for deferred background MCP discovery polling and live interval setting."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from agent_utils.core.events import InputReceived
+from agent_utils.runtime.loop import Runtime
+
+from test_mcp_gating import build_mcp_session, mcp
+
+
+def _wait_until(predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class DiscoveryIntervalParsingTests(unittest.TestCase):
+    def test_defaults_clamping_and_rejections(self):
+        default = mcp._DEFAULT_DISCOVERY_POLL_SECONDS
+        self.assertEqual(default, 120.0)
+        for bad in (None, "nope", True, False, float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(mcp._parse_discovery_interval(bad), default)
+        self.assertEqual(mcp._parse_discovery_interval(5), 10.0)
+        self.assertEqual(mcp._parse_discovery_interval(99_999), 3600.0)
+        self.assertEqual(mcp._parse_discovery_interval("45"), 45.0)
+
+
+class BackgroundPollingTests(unittest.TestCase):
+    def _stub_registry(self):
+        reg = mcp.MCPClientRegistry()
+        loads: list[bool] = []
+        polls: list[int] = []
+        reg._load_config = lambda force=False: loads.append(bool(force))
+        reg._discover_all = lambda: polls.append(1)
+        return reg, loads, polls
+
+    def test_polling_is_deferred_until_first_mcp_tool_call(self):
+        reg, _, polls = self._stub_registry()
+        session, _, driver = build_mcp_session(reg, batch_deadline_s=None, schema_mode="proxy")
+        with Runtime(session, drivers=[driver]) as rt:
+            session.render()
+            time.sleep(0.05)
+            # No polling thread or discovery until an MCP tool is actually used.
+            self.assertIsNone(reg._poll_thread)
+            self.assertEqual(polls, [])
+
+            rt.post(InputReceived(message={
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "mcp_status", "arguments": "{}"}}],
+            }))
+            self.assertTrue(rt.step_once(timeout=1.0))
+            self.assertTrue(rt.step_once(timeout=2.0))
+            thread = reg._poll_thread
+            self.assertIsNotNone(thread)
+            self.assertTrue(thread.daemon)
+            self.assertTrue(_wait_until(lambda: bool(polls)))
+        self.assertFalse(thread.is_alive())
+
+    def test_close_stops_poller_and_prevents_restart(self):
+        reg, loads, polls = self._stub_registry()
+        reg.begin_polling()
+        thread = reg._poll_thread
+        self.assertTrue(_wait_until(lambda: bool(polls)))
+        reg.close_all()
+        self.assertFalse(thread.is_alive())
+        reg.begin_polling()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(loads, [True])
+
+    def test_periodic_interval_and_live_set_poll_interval_wake(self):
+        reg, loads, polls = self._stub_registry()
+        reg._poll_interval_seconds = 3600.0
+        reg.begin_polling()
+        try:
+            self.assertTrue(_wait_until(lambda: len(polls) == 1))
+            # Live interval update interrupts the 3600s sleep immediately.
+            reg.set_poll_interval(10.0)
+            self.assertTrue(_wait_until(lambda: len(polls) >= 2))
+        finally:
+            reg.close_all()
+        self.assertEqual(loads[0], True)
+        self.assertNotIn(True, loads[1:])
+
+    def test_unchanged_rediscovery_does_not_emit_catalog_change(self):
+        emits: list[dict] = []
+        reg = mcp.MCPClientRegistry(on_catalog_change=lambda snap: emits.append(snap))
+        reg._servers["fake"] = mcp.MCPServerConfig(name="fake", command="unused")
+        client = Mock()
+        client.list_tools.return_value = [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object"}}]
+        reg._clients["fake"] = client
+        try:
+            reg._discover_server("fake", force=True)
+            self.assertEqual(len(emits), 1)
+            reg._discover_server("fake", force=True)
+            self.assertEqual(len(emits), 1)  # unchanged -> no spurious emit
+            client.list_tools.return_value = [{"name": "ping", "description": "Updated", "inputSchema": {"type": "object"}}]
+            reg._discover_server("fake", force=True)
+            self.assertEqual(len(emits), 2)  # drifted -> emits
+        finally:
+            reg.close_all()
+
+    def test_config_setting_roundtrip_and_sync_request_wakes_poller_without_disk_race(self):
+        from test_settings import build_settings_session, dispatch_settings, edit
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cfg_dir = root / "plugin-configs" / "azo-plugin-mcp-client"
+            cfg_dir.mkdir(parents=True)
+            path = cfg_dir / "mcp_servers.json"
+            path.write_text(json.dumps({
+                "mcpServers": {"fake": {"enabled": True, "command": "unused"}},
+                "discovery_interval_seconds": 3600,
+            }))
+            old = os.environ.pop("AZO_MCP_CONFIG", None)
+            try:
+                with patch.dict(os.environ, {"AGENT_ZOO_HOME": str(root)}):
+                    session, _ = build_settings_session()
+                    listing = dispatch_settings(session, action="list")
+                    row = next(r for r in listing["settings"] if r["key"] == "mcp.discovery_interval_ms")
+                    self.assertEqual(row["value"], 3_600_000)
+
+                    res = edit(session, listing, "discovery_interval_ms", 15_000)
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(json.loads(path.read_text())["discovery_interval_seconds"], 15)
+
+                    # Invalid edits rejected without mutating disk.
+                    self.assertFalse(edit(session, res, "discovery_interval_ms", True)["ok"])
+                    self.assertFalse(edit(session, res, "discovery_interval_ms", 5000)["ok"])
+                    self.assertFalse(edit(session, res, "discovery_interval_ms", 15_000.5)["ok"])
+                    self.assertEqual(json.loads(path.read_text())["discovery_interval_seconds"], 15)
+
+                # Even if disk still holds 3600s (StoreUpdate not yet flushed),
+                # MCPSyncCatalogRequest(discovery_interval_seconds=10.0) wakes the poller.
+                path.write_text(json.dumps({"mcpServers": {}, "discovery_interval_seconds": 3600}))
+                reg = mcp.MCPClientRegistry()
+                polls: list[int] = []
+                reg._discover_all = lambda: polls.append(1)
+                driver = mcp.MCPClientDriver(registry=reg)
+                with patch.object(mcp, "_default_config_path", lambda: path):
+                    try:
+                        reg.begin_polling()
+                        self.assertTrue(_wait_until(lambda: len(polls) == 1))
+                        driver.execute(mcp.MCPSyncCatalogRequest(force=True, discovery_interval_seconds=10.0))
+                        self.assertEqual(reg._poll_interval_seconds, 10.0)
+                        self.assertTrue(_wait_until(lambda: len(polls) >= 2))
+                    finally:
+                        driver.close()
+            finally:
+                if old is not None:
+                    os.environ["AZO_MCP_CONFIG"] = old
+
+    def test_deferred_polling_populates_catalog_after_mcp_status_e2e(self):
+        from test_mcp_protocol import FAKE_SERVER
+
+        with tempfile.TemporaryDirectory() as directory:
+            wire_path = Path(directory) / "wire.jsonl"
+            cfg_path = Path(directory) / "mcp.json"
+            options = {"era": "modern", "call_result": {"content": [{"type": "text", "text": "ok"}]}}
+            cfg_path.write_text(json.dumps({"mcpServers": {"fake": {
+                "command": sys.executable,
+                "args": ["-u", "-c", FAKE_SERVER, json.dumps(options), str(wire_path)],
+                "enabled": True,
+                "timeout_seconds": 2,
+            }}}))
+            reg = mcp.MCPClientRegistry()
+            session, _, driver = build_mcp_session(reg, batch_deadline_s=None, schema_mode="proxy")
+            with patch.object(mcp, "_default_config_path", lambda: cfg_path):
+                with Runtime(session, drivers=[driver]) as rt:
+                    session.render()
+                    surface_before = dict(session.state.tool_schemas)
+                    self.assertEqual(reg.virtual_tools, {})
+                    rt.post(InputReceived(message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "tc_s", "type": "function", "function": {"name": "mcp_status", "arguments": "{}"}}],
+                    }))
+                    self.assertTrue(rt.step_once(timeout=1.0))
+                    self.assertTrue(rt.step_once(timeout=2.0))
+                    self.assertTrue(_wait_until(lambda: len(reg.virtual_tools) == 2, timeout=10.0))
+                    self.assertEqual(session.state.tool_schemas, surface_before)
+
+
+if __name__ == "__main__":
+    unittest.main()

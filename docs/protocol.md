@@ -25,6 +25,8 @@ Startup is serialized. Failed stdio handshakes close and reap the subprocess; HT
 
 The plugin does not implement legacy SSE endpoint discovery, OAuth/token refresh, sampling, elicitation, roots, subscriptions, task extensions, or discovery-result reuse governed by TTL/cache scope. Static HTTP headers are supported, but credentials remain the operator's responsibility. It does not claim those optional client capabilities. Modern discovery metadata is a snapshot, not a cross-request authorization cache. Server instructions are available for diagnostics but are not automatically injected into model prompts. Registry refresh/publication and provider behavior are separate concerns.
 
+Background catalog polling is deferred until the session invokes an MCP tool, keeping sessions that never use MCP free of background threads and server subprocesses. Once active, the poller re-reads config and re-lists enabled servers every `discovery_interval_seconds` (default 120, clamped 10–3600, exposed as `mcp.discovery_interval_ms` in `/config`), emitting catalog updates only on tool drift and stopping cleanly during driver shutdown.
+
 ## Offline verification
 
 `tests/test_mcp_protocol.py` uses disposable Python stdio fake servers and `tests/test_mcp_http.py` uses a local disposable HTTP server; both use stdlib `unittest`. The HTTP tests cover config normalization, header expansion, session reuse, protocol headers, JSON/SSE responses, 202 notifications, registry discovery, and routed calls. The tests execute no external MCP tools and need no credentials. A live REA interoperability test is not part of this validation.

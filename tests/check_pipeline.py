@@ -49,9 +49,11 @@ with tempfile.TemporaryDirectory(prefix="mcp-plugin-check-") as temporary:
                 session.pipeline = pipeline
                 session.ensure_initialized()
                 session.render()
-                assert hasattr(session.state, "mcp_enabled_tools"), name
-                for tool_name in ("mcp_status", "mcp_refresh", "search_mcp", "enable_mcp_tool"):
+                selection = session.state.durable("mcp_client", mcp.MCPClientState)
+                assert selection.enabled_tools == [], name
+                for tool_name in ("mcp_status", "search_mcp", "mcp_schema", "invoke_mcp"):
                     assert tool_name in session.state.tool_schemas, (name, tool_name)
+                assert "enable_mcp_tool" not in session.state.tool_schemas, name
                 print(f"{name}: MCP plugin registered; session selection state initialized")
             finally:
                 for d in drivers:

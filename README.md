@@ -1,6 +1,6 @@
 # azo-plugin-mcp-client
 
-Userspace Agent Zoo plugin for configured stdio or Streamable HTTP MCP servers. Discovery fills a local catalog; endpoint schemas remain hidden until explicitly enabled for the current session. No native provider tool-search feature is required.
+Userspace Agent Zoo plugin for configured stdio or Streamable HTTP MCP servers. Discovery fills a local catalog. By default, endpoints are exposed through a frozen proxy tool surface (`mcp_status`, `search_mcp`, `mcp_schema`, `invoke_mcp`) that never mutates `state.tool_schemas` mid-session, keeping provider prompt-cache prefixes stable. No native provider tool-search feature is required.
 
 ## Install and configure
 
@@ -24,21 +24,23 @@ Remote Streamable HTTP servers use `type: "http"`, a complete `url`, and optiona
 }
 ```
 
-## Search, enable, call
+The config also accepts optional top-level `schema_mode` (`"proxy"` default, `"native"` opt-in) and `discovery_interval_seconds` (default 120, clamped 10–3600; exposed in `/config` as `mcp.discovery_interval_ms`).
+
+## Search, schema, invoke (proxy mode, default)
 
 ```python
 search_mcp(query="inspect", server="rea")
-enable_mcp_tool(tool=["mcp_rea_inspect_binary"])
-# Then call the exact endpoint using its newly exposed schema.
+mcp_schema(tools=["mcp_rea_inspect_binary"])  # optional: full input schemas
+invoke_mcp(tool="mcp_rea_inspect_binary", args={"path": "/repo/app.py"})
 ```
 
-The endpoint name above is illustrative: use exact names returned by `search_mcp`. A fresh session exposes only `search_mcp`, `enable_mcp_tool`, `mcp_status`, and `mcp_refresh` from this plugin. Search matches case-insensitive words across server names, endpoint names, and descriptions; it returns short descriptions, not input schemas. Empty `query` lists the catalog. Results default to 20 per page, with `limit` capped at 50 and a next-page offset shown only when more matches remain. Search output is one callable name and concise description per line; already enabled endpoints are marked. Status summarizes each server's availability, protocol, catalog count, and enabled count, adding discovery/error/backoff details only when relevant. The enablement acknowledgment remains a small structured object.
+A fresh session exposes only `mcp_status`, `search_mcp`, `mcp_schema`, and `invoke_mcp`, and none of these calls mutates `state.tool_schemas`. Background discovery polling starts lazily after the agent uses any MCP tool, then re-reads config and re-lists enabled servers every `discovery_interval_seconds` (emitting catalog updates only when tools drift). `search_mcp` also triggers discovery for missing or dirty catalogs with a 1-second bounded wait.
 
-Search schedules discovery for missing or dirty catalogs and waits at most one second. A slow server may still be pending; retry search or call `mcp_refresh(server="rea", wait_seconds=10)`. Refresh does not enable anything and still returns immediately by default. Normal schema publication does not start servers or perform MCP requests.
+`mcp_schema(tools: list[str])` prints full input schemas for selected endpoints and records them in durable session state (`schema_dumps`, keyed by entry index and schema hash). `invoke_mcp(tool, args=None, server=None)` resolves an exact virtual name or bare tool name (with optional `server`), validates `args` against the cached JSON schema before dispatch, and on mismatch returns a diagnosis-first error plus the expected schema—at most once per visible, unchanged context (automatically re-dumping after compaction, `/forget`, or server-side schema drift).
 
-`enable_mcp_tool(tool: list[str])` is additive and idempotent. Unknown names reject the whole batch. Enabling never executes endpoints. Guessed calls to disabled endpoints are rejected. Enabled names are session state, not a global setting; they survive save/load and become available after rediscovery. New sessions start empty. Refresh removes vanished schemas, but retains explicit selections for endpoints that return. There is deliberately no automatic enable-all behavior.
+## Native mode (opt-in)
 
-Upgrading an old session removes its previously eager MCP schema advertisements; they do not count as explicit selections. Unrelated tools are preserved. Config changes discard stale in-flight discovery results rather than installing tools from a replaced server.
+Set `"schema_mode": "native"` in the MCP config file (or pass `schema_mode="native"` to `mcp_client_feature`) to restore `enable_mcp_tool`. A fresh native-mode session exposes `mcp_status`, `search_mcp`, and `enable_mcp_tool`. `enable_mcp_tool(tool: list[str])` is additive, atomic, idempotent, and persisted per session; note that publishing endpoint schemas mutates `state.tool_schemas` mid-session and invalidates provider prompt-cache prefixes. Switching a session from native to proxy mode strips leftover owned endpoints.
 
 ## Protocol support
 
@@ -56,10 +58,11 @@ The plugin does not implement a general-purpose tool-search system or rely on em
 ## `/config` settings
 
 Each configured server exposes **Enabled** (boolean) and **Timeout (ms)**
-(integer, 1000–600000). These are configured values, applied by the existing MCP
-configuration poll on the next pipeline pass or explicit MCP operation; changing
-a value does not itself connect to a server. Reload after adding/removing servers
-to rebuild the settings catalog. Disabled servers remain editable.
+(integer, 1000–600000), plus a global **Discovery interval (ms)** entry
+(`mcp.discovery_interval_ms`, integer 10000–3600000). Changing a value applies live
+to any active poller and does not itself connect to a server. Reload after
+adding/removing servers to rebuild the settings catalog. Disabled servers remain
+editable.
 
 Edits use the same `AZO_MCP_CONFIG` / state-home / development-fallback path as
 the runtime, preserve unrelated server and document fields and file permissions,
@@ -70,4 +73,4 @@ rounded. Concurrent external file edits are not locked (last writer wins).
 
 Commands, arguments, environment, credentials, URLs, paths, prefixes, prompts, and
 arbitrary nested data are intentionally not exposed. An unreadable document has
-a read-only diagnostic row until repaired and reloaded. No servers means no rows.
+a read-only diagnostic row until repaired and reloaded. No servers means no per-server rows; the global discovery-interval row remains whenever the document is readable.

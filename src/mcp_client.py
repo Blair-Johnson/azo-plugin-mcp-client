@@ -1,22 +1,26 @@
 """Userspace MCP client addon for agent-zoo (Sans-I/O event-driven architecture).
 
-This plugin discovers MCP tools into a searchable catalog, publishes only
-session-enabled endpoints, and routes their calls over MCP ``tools/call``.
-Discovery is explicit or background-only so unreliable servers cannot stall turns.
+This plugin discovers MCP tools into a searchable catalog via eager background
+polling (with ``search_mcp`` as a bounded lazy fallback). By default it exposes
+a frozen proxy tool surface (``mcp_status``, ``search_mcp``, ``mcp_schema``,
+``invoke_mcp``) that never mutates ``state.tool_schemas`` mid-session, keeping
+provider prompt-cache prefixes stable. Setting ``"schema_mode": "native"`` in
+the MCP config restores explicit ``enable_mcp_tool`` schema publication.
 
 Architecture:
 - Pure Sans-I/O pipeline layer:
   * Typed ``MCP*Request`` IO requests (subclasses of ``IoRequest``) and
     ``MCPCatalogUpdated`` event (subclass of ``Event``).
-  * Four management ``Tool`` subclasses (``mcp_status``, ``mcp_refresh``,
-    ``search_mcp``, ``enable_mcp_tool``) that yield ``MCP*Request``s or mutate
-    session state purely without performing OS/network/subprocess IO.
-  * ``MCPVirtualToolRouter`` component (ordered after ``Tool``, before
-    ``UnknownToolFallback``) routing enabled virtual ``mcp_*`` endpoint calls
-    via ``MCPCallToolRequest``.
+  * Management ``Tool`` subclasses (``mcp_status``, ``search_mcp``, plus
+    ``mcp_schema``/``invoke_mcp`` in proxy mode or ``enable_mcp_tool`` in
+    native mode) that yield ``MCP*Request``s or mutate session state purely
+    without performing OS/network/subprocess IO.
+  * ``MCPVirtualToolRouter`` component (native mode only, ordered after
+    ``Tool``, before ``UnknownToolFallback``) routing enabled virtual ``mcp_*``
+    endpoint calls via ``MCPCallToolRequest``.
   * ``MCPToolSchemaPublisher`` component (ordered after ``SchemaPublisher``)
-    publishing only explicitly enabled virtual MCP schemas onto
-    ``state.tool_schemas`` and stripping legacy eager MCP schemas.
+    publishing explicitly enabled virtual MCP schemas in native mode or
+    stripping owned endpoints in proxy mode.
 - External IO runtime layer:
   * ``MCPClientDriver`` (subclass of ``agent_zoo.durability.ThreadPoolDriver``),
     contributed via ``Feature(..., drivers=[...])``, owning ``MCPClientRegistry``,
@@ -50,6 +54,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -105,13 +110,18 @@ _HTTP_TRANSPORT_NAMES = frozenset({"http", "streamable-http", "streamable_http"}
 _STDIO_TRANSPORT_NAMES = frozenset({"stdio", ""})
 _CONFIG_POLL_SECONDS = 2.0
 _DISCOVERY_RETRY_SECONDS = 60.0
-_DEFAULT_REFRESH_WAIT_SECONDS = 0.0
+_DEFAULT_DISCOVERY_POLL_SECONDS = 120.0
+_MIN_DISCOVERY_POLL_SECONDS = 10.0
+_MAX_DISCOVERY_POLL_SECONDS = 3600.0
+_MAX_VALIDATION_SCHEMA_CHARS = 200_000
+_MAX_DUMP_SCHEMA_CHARS = 20_000
 _MAX_FUNCTION_NAME = 64
 _RESERVED_CONTROL_NAMES = frozenset({
     "mcp_status",
-    "mcp_refresh",
     "search_mcp",
     "enable_mcp_tool",
+    "mcp_schema",
+    "invoke_mcp",
     "mcp_virtual_tool_router",
 })
 
@@ -209,6 +219,17 @@ class MCPVirtualTool:
         self.tool_name = tool_name
         self.schema = schema
         self.description = description
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, MCPVirtualTool):
+            return NotImplemented
+        return (
+            self.virtual_name == other.virtual_name
+            and self.server_name == other.server_name
+            and self.tool_name == other.tool_name
+            and self.schema == other.schema
+            and self.description == other.description
+        )
 
 
 def _json_dump(value: Any) -> str:
@@ -1196,6 +1217,25 @@ class StreamableHTTPMCPClient(StdioMCPClient):
         }
 
 
+def _parse_discovery_interval(raw: Any) -> float:
+    """Parse and clamp ``discovery_interval_seconds``; fall back to the default."""
+    if raw is None:
+        return _DEFAULT_DISCOVERY_POLL_SECONDS
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        seconds = float(raw)
+        if not math.isfinite(seconds):
+            raise ValueError
+    except (TypeError, ValueError):
+        log.warning(
+            "Ignoring invalid discovery_interval_seconds %r; using %ss",
+            raw, _DEFAULT_DISCOVERY_POLL_SECONDS,
+        )
+        return _DEFAULT_DISCOVERY_POLL_SECONDS
+    return min(_MAX_DISCOVERY_POLL_SECONDS, max(_MIN_DISCOVERY_POLL_SECONDS, seconds))
+
+
 class MCPClientRegistry:
     """Loads MCP config, owns stdio/HTTP clients, and caches virtual tool schemas."""
 
@@ -1219,6 +1259,10 @@ class MCPClientRegistry:
         self._discovery_status: dict[str, str] = {}
         self._on_catalog_change = on_catalog_change
         self._closed = False
+        self._poll_stop = threading.Event()
+        self._poll_wake = threading.Event()
+        self._poll_thread: threading.Thread | None = None
+        self._poll_interval_seconds = _DEFAULT_DISCOVERY_POLL_SECONDS
 
     @staticmethod
     def _make_client(config: MCPServerConfig) -> StdioMCPClient:
@@ -1242,11 +1286,17 @@ class MCPClientRegistry:
     def close_all(self) -> None:
         with self._lock:
             self._closed = True
+            self._poll_stop.set()
+            self._poll_wake.set()
+            poll_thread = self._poll_thread
+            self._poll_thread = None
             clients = list(self._clients.values())
             threads = list(self._discovery_threads.values())
+        current = threading.current_thread()
+        if poll_thread is not None and poll_thread is not current and poll_thread.is_alive():
+            poll_thread.join(timeout=2.0)
         for client in clients:
             client.close()
-        current = threading.current_thread()
         for thread in threads:
             if thread is not current and thread.is_alive():
                 thread.join(timeout=2.0)
@@ -1261,7 +1311,7 @@ class MCPClientRegistry:
         self,
         server: str | None = None,
         force: bool = False,
-        wait_seconds: float | None = _DEFAULT_REFRESH_WAIT_SECONDS,
+        wait_seconds: float | None = 0.0,
         enabled: Iterable[str] | None = None,
     ) -> str:
         self._load_config(force=True)
@@ -1285,6 +1335,7 @@ class MCPClientRegistry:
 
     def _load_config(self, force: bool = False) -> None:
         catalog_snapshot: dict[str, MCPVirtualTool] | None = None
+        interval_changed = False
         with self._lock:
             now = time.monotonic()
             if not force and now - self._last_config_check < _CONFIG_POLL_SECONDS:
@@ -1303,6 +1354,9 @@ class MCPClientRegistry:
                     return
                 raw = _load_config_document(path)
                 servers = _normalize_config(raw)
+                interval = _parse_discovery_interval(raw.get("discovery_interval_seconds"))
+                interval_changed = interval != self._poll_interval_seconds
+                self._poll_interval_seconds = interval
                 self._config_error = None
             except Exception as exc:
                 self._config_error = str(exc)
@@ -1331,8 +1385,60 @@ class MCPClientRegistry:
 
         for client in clients_to_close:
             client.close()
+        if interval_changed:
+            self._poll_wake.set()
         if catalog_snapshot is not None:
             self._emit_catalog_change(catalog_snapshot)
+
+    def set_poll_interval(self, seconds: float) -> None:
+        """Apply a live discovery interval update immediately without racing disk persistence."""
+        interval = _parse_discovery_interval(seconds)
+        with self._lock:
+            changed = interval != self._poll_interval_seconds
+            self._poll_interval_seconds = interval
+            self._config_mtime_ns = None
+        if changed:
+            self._poll_wake.set()
+
+    def begin_polling(self, *, immediate: bool = True) -> None:
+        """Start the idempotent background discovery poller daemon thread."""
+        with self._lock:
+            if self._closed or (self._poll_thread is not None and self._poll_thread.is_alive()):
+                return
+            self._poll_stop.clear()
+            self._poll_wake.clear()
+            thread = threading.Thread(
+                target=self._poll_loop,
+                args=(immediate,),
+                name="mcp-discovery-poll",
+                daemon=True,
+            )
+            self._poll_thread = thread
+            thread.start()
+
+    def _poll_loop(self, immediate: bool = True) -> None:
+        first = True
+        if not immediate:
+            with self._lock:
+                interval = self._poll_interval_seconds
+            self._poll_wake.wait(timeout=interval)
+            self._poll_wake.clear()
+            first = False
+        while not self._poll_stop.is_set():
+            try:
+                self._load_config(force=first)
+                if first:
+                    self._poll_wake.clear()
+                if self._poll_stop.is_set():
+                    return
+                self._discover_all()
+            except Exception:
+                log.debug("MCP background discovery poll failed", exc_info=True)
+            first = False
+            with self._lock:
+                interval = self._poll_interval_seconds
+            self._poll_wake.wait(timeout=interval)
+            self._poll_wake.clear()
 
     def _discover_all(self, force: bool = False) -> None:
         with self._lock:
@@ -1428,13 +1534,24 @@ class MCPClientRegistry:
                 if self._discovery_threads.get(name) is threading.current_thread():
                     self._discovery_threads.pop(name, None)
                 return
+            previous = {
+                vn: self._virtual_tools[vn]
+                for vn in self._server_virtuals.get(name, ())
+                if vn in self._virtual_tools
+            }
             self._install_virtual_tools(name, tools)
             self._next_retry_at.pop(name, None)
             self._discovery_status[name] = f"ok: {len(tools)} tool(s)"
             current = threading.current_thread()
             if self._discovery_threads.get(name) is current:
                 self._discovery_threads.pop(name, None)
-            catalog_snapshot = dict(self._virtual_tools)
+            installed = {
+                vn: self._virtual_tools[vn]
+                for vn in self._server_virtuals.get(name, ())
+                if vn in self._virtual_tools
+            }
+            if previous != installed:
+                catalog_snapshot = dict(self._virtual_tools)
         if catalog_snapshot is not None:
             self._emit_catalog_change(catalog_snapshot)
 
@@ -1552,7 +1669,7 @@ class MCPClientRegistry:
                 return "ERROR: MCP client registry is closed."
             mapping = self._virtual_tools.get(virtual_name)
             if mapping is None:
-                return f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run mcp_refresh and mcp_status."
+                return f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run search_mcp and mcp_status."
             cfg = self._servers.get(mapping.server_name)
             if cfg is None or not cfg.enabled:
                 return f"ERROR: MCP server {mapping.server_name!r} is no longer configured or enabled."
@@ -1705,16 +1822,6 @@ class MCPRequest(IoRequest):
 class MCPStatusRequest(MCPRequest):
     """Request formatted MCP server status text."""
 
-    enabled: tuple[str, ...] = ()
-
-
-@dataclass
-class MCPRefreshRequest(MCPRequest):
-    """Reload MCP config and schedule discovery for one or all servers."""
-
-    server: str | None = None
-    force: bool = True
-    wait_seconds: float = 0.0
     enabled: tuple[str, ...] | None = None
 
 
@@ -1741,19 +1848,12 @@ class MCPSyncCatalogRequest(MCPRequest):
     """Poll MCP config without starting servers and return the current catalog snapshot."""
 
     force: bool = False
+    discovery_interval_seconds: float | None = None
 
 
 @dataclass(frozen=True)
 class MCPStatusResult:
     """Driver response for ``MCPStatusRequest``."""
-
-    text: str
-    catalog: dict[str, MCPVirtualTool] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class MCPRefreshResult:
-    """Driver response for ``MCPRefreshRequest``."""
 
     text: str
     catalog: dict[str, MCPVirtualTool] = field(default_factory=dict)
@@ -1795,7 +1895,7 @@ class MCPCatalog:
 
     Contains only pure schema metadata (zero subprocesses, sockets, threads, or
     file I/O). Kept outside durable ``State`` attributes so session persistence
-    records only explicit user selections (``state.mcp_enabled_tools``).
+    records only durable ``mcp_client`` state.
     """
 
     def __init__(self, tools: dict[str, MCPVirtualTool] | None = None) -> None:
@@ -1817,15 +1917,19 @@ class MCPCatalog:
 
 @dataclass
 class MCPClientState:
-    """Durable per-session MCP virtual tool selection."""
+    """Durable per-session MCP virtual tool selection and schema-dump tracking."""
 
     enabled_tools: list[str] = field(default_factory=list)
+    # virtual_name -> {"entry": int, "hash": str} of the latest schema dump so
+    # invoke_mcp validation errors re-dump only after compaction/forget or drift.
+    schema_dumps: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 MCP_CLIENT_DURABLE_SPEC = DurableSpec(
     name="mcp_client",
     cls=MCPClientState,
-    version=1,
+    version=2,
+    migrate={1: lambda data: data},
     on_fork="copy",
 )
 
@@ -1878,16 +1982,10 @@ class MCPClientDriver(ThreadPoolDriver):
 
     def execute(self, req: IoRequest) -> Any:
         if isinstance(req, MCPStatusRequest):
-            text = self.registry.status_text(enabled=set(req.enabled))
+            enabled = set(req.enabled) if req.enabled is not None else None
+            text = self.registry.status_text(enabled=enabled)
+            self.registry.begin_polling(immediate=True)
             return MCPStatusResult(text=text, catalog=self.registry.virtual_tools)
-        if isinstance(req, MCPRefreshRequest):
-            text = self.registry.refresh(
-                server=req.server,
-                force=req.force,
-                wait_seconds=req.wait_seconds,
-                enabled=req.enabled,
-            )
-            return MCPRefreshResult(text=text, catalog=self.registry.virtual_tools)
         if isinstance(req, MCPSearchRequest):
             result = self.registry.search_tools(
                 query=req.query,
@@ -1895,16 +1993,20 @@ class MCPClientDriver(ThreadPoolDriver):
                 limit=req.limit,
                 offset=req.offset,
             )
+            self.registry.begin_polling(immediate=bool(req.server))
             return MCPSearchResult(result=result, catalog=self.registry.virtual_tools)
         if isinstance(req, MCPCallToolRequest):
             text = self.registry.call_virtual_tool(req.virtual_name, dict(req.arguments))
             is_error = text.startswith(("ERROR:", "MCP TOOL ERROR"))
+            self.registry.begin_polling(immediate=False)
             return MCPCallResult(text=text, is_error=is_error, catalog=self.registry.virtual_tools)
         if isinstance(req, MCPSyncCatalogRequest):
             if req.force:
                 self.registry._load_config(force=True)
             else:
                 self.registry.sync_for_publish()
+            if req.discovery_interval_seconds is not None:
+                self.registry.set_poll_interval(req.discovery_interval_seconds)
             return MCPSyncResult(catalog=self.registry.virtual_tools)
         raise TypeError(f"Unsupported MCPRequest: {type(req).__name__}")
 
@@ -1943,11 +2045,16 @@ def _owns_endpoint(entry: Any) -> bool:
     return entry.get("mcp_endpoint") is True or str(function.get("description", "")).startswith("[MCP:")
 
 
-def _publish_virtual_schemas(state: State, catalog: MCPCatalog) -> None:
-    """Publish only explicitly enabled virtual MCP endpoints onto ``state.tool_schemas``."""
+def _remove_owned_endpoints(state: State) -> None:
+    """Strip every published MCP virtual endpoint from ``state.tool_schemas``."""
     for name, entry in list(state.tool_schemas.items()):
         if _owns_endpoint(entry):
             del state.tool_schemas[name]
+
+
+def _publish_virtual_schemas(state: State, catalog: MCPCatalog) -> None:
+    """Publish only explicitly enabled virtual MCP endpoints onto ``state.tool_schemas``."""
+    _remove_owned_endpoints(state)
     vtools = catalog.virtual_tools
     for name in sorted(_enabled_names(state) & vtools.keys()):
         if name in state.tool_schemas:
@@ -1960,15 +2067,241 @@ def _publish_virtual_schemas(state: State, catalog: MCPCatalog) -> None:
         }
 
 
+# ---------------------------------------------------------------------------
+# Proxy-mode helpers: schema visibility, argument validation, target resolution
+# ---------------------------------------------------------------------------
+
+def _current_entry_index(state: State) -> int:
+    entries = getattr(state, "entries", None) or []
+    if not entries:
+        return -1
+    try:
+        return int(getattr(entries[-1], "index", len(entries) - 1))
+    except (TypeError, ValueError):
+        return len(entries) - 1
+
+
+def _current_turn(state: State) -> int:
+    step = getattr(state, "step", None)
+    if step is not None:
+        try:
+            return int(step)
+        except (TypeError, ValueError):
+            pass
+    entries = getattr(state, "entries", None) or []
+    if entries:
+        try:
+            return int(getattr(entries[-1], "step", len(entries) - 1))
+        except (TypeError, ValueError):
+            return len(entries) - 1
+    return 0
+
+
+def _latest_applicable_handoff(state: State) -> Any | None:
+    """Duck-typed mirror of agent-zoo's ``latest_applicable_handoff``."""
+    docs = list(getattr(getattr(state, "context_compaction", None), "handoff_docs", None) or ())
+    if not docs:
+        return None
+    turn = _current_turn(state)
+    entry_idx = _current_entry_index(state)
+    for doc in reversed(docs):
+        if getattr(doc, "error", None):
+            continue
+        try:
+            if (
+                int(getattr(doc, "source_end_turn", 0)) <= turn
+                and int(getattr(doc, "source_end_entry_index", -1)) <= entry_idx
+            ):
+                return doc
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _schema_dump_visible(state: State, entry_index: int) -> bool:
+    """True while a schema dumped at ``entry_index`` remains in the rendered context."""
+    entries = getattr(state, "entries", None) or []
+    if 0 <= entry_index < len(entries) and getattr(entries[entry_index], "forgotten", False):
+        return False
+    doc = _latest_applicable_handoff(state)
+    if doc is None:
+        return True
+    tail = getattr(doc, "preserved_tail_start_entry_index", None)
+    src_end = getattr(doc, "source_end_entry_index", None)
+    if tail is None:
+        return True
+    try:
+        if src_end is not None and int(src_end) >= int(tail):
+            return True  # mirrors ContextCompactionRenderer's inactive-handoff guard
+        return int(entry_index) >= int(tail)
+    except (TypeError, ValueError):
+        return True
+
+
+def _tool_parameters(schema: Any) -> dict[str, Any]:
+    """Extract the JSON-schema ``parameters`` object from an OpenAI-style tool schema."""
+    if isinstance(schema, dict):
+        fn = schema.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("parameters"), dict):
+            return fn["parameters"]
+        if isinstance(schema.get("parameters"), dict):
+            return schema["parameters"]
+    return {"type": "object", "properties": {}}
+
+
+def _schema_fingerprint(parameters: Any) -> str:
+    try:
+        raw = json.dumps(parameters, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        raw = repr(parameters)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _schema_dump_shown(state: State, virtual_name: str, parameters: Any) -> bool:
+    rec = _mcp_state(state).schema_dumps.get(virtual_name)
+    if not isinstance(rec, dict):
+        return False
+    entry = rec.get("entry")
+    if not isinstance(entry, int) or isinstance(entry, bool):
+        return False
+    return rec.get("hash") == _schema_fingerprint(parameters) and _schema_dump_visible(state, entry)
+
+
+def _record_schema_dump(state: State, virtual_name: str, parameters: Any) -> None:
+    _mcp_state(state).schema_dumps[virtual_name] = {
+        "entry": _current_entry_index(state),
+        "hash": _schema_fingerprint(parameters),
+    }
+
+
+def _fallback_validate_args(parameters: dict[str, Any], args: dict[str, Any]) -> list[str]:
+    """Minimal stdlib fallback used only when ``jsonschema`` is not installed."""
+    raw_props = parameters.get("properties")
+    if raw_props is not None and not isinstance(raw_props, dict):
+        return []
+    props = raw_props or {}
+    issues: list[str] = []
+    if parameters.get("additionalProperties") is False and not parameters.get("patternProperties"):
+        for name in sorted(set(args) - set(props)):
+            issues.append(f"Additional properties are not allowed ({name!r} was unexpected)")
+    required = parameters.get("required")
+    if isinstance(required, list):
+        for name in required:
+            if isinstance(name, str) and name not in args:
+                issues.append(f"{name!r} is a required property")
+    checks: dict[str, Callable[[Any], bool]] = {
+        "string": lambda v: isinstance(v, str),
+        "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+        "boolean": lambda v: isinstance(v, bool),
+        "array": lambda v: isinstance(v, list),
+        "object": lambda v: isinstance(v, dict),
+        "null": lambda v: v is None,
+    }
+    for name, value in sorted(args.items()):
+        spec = props.get(name)
+        if not isinstance(spec, dict):
+            continue
+        expected = spec.get("type")
+        if expected is not None:
+            types = expected if isinstance(expected, list) else [expected]
+            if not any((checks.get(str(t)) or (lambda _: True))(value) for t in types):
+                issues.append(f"{_brief(repr(value), 80)} is not of type {expected!r} (at '{name}')")
+        enum = spec.get("enum")
+        if isinstance(enum, list) and not any(
+            item == value and isinstance(item, bool) is isinstance(value, bool) for item in enum
+        ):
+            issues.append(f"{_brief(repr(value), 80)} is not one of {_brief(repr(enum), 120)} (at '{name}')")
+    return issues
+
+
+def _validate_tool_args(parameters: Any, args: Any) -> list[str]:
+    """Validate ``args`` against a server-supplied JSON schema without ever crashing on bad schemas."""
+    if not isinstance(args, dict):
+        return [f"arguments must be a JSON object (got {type(args).__name__})"]
+    if not isinstance(parameters, dict):
+        return []
+    try:
+        serialized = json.dumps(parameters)
+    except (TypeError, ValueError, RecursionError):
+        return []
+    if len(serialized) > _MAX_VALIDATION_SCHEMA_CHARS:
+        return []
+
+    issues: list[str] = []
+    try:
+        import jsonschema
+    except ImportError:
+        issues = _fallback_validate_args(parameters, args)
+    else:
+        try:
+            validator = jsonschema.validators.validator_for(parameters)(parameters)
+            errs = sorted(
+                validator.iter_errors(args),
+                key=lambda e: ([str(p) for p in e.absolute_path], str(e.validator), str(e.message)),
+            )
+            for err in errs:
+                loc = "/".join(str(part) for part in err.absolute_path)
+                msg = _brief(err.message, 240)
+                issues.append(f"{msg} (at '{loc}')" if loc else msg)
+        except Exception:
+            return []
+
+    if len(issues) > 8:
+        return issues[:8] + [f"... and {len(issues) - 8} more issue(s)"]
+    return issues
+
+
+def _resolve_invoke_target(
+    catalog: MCPCatalog, tool: str, server: str | None
+) -> tuple[MCPVirtualTool | None, str]:
+    """Resolve an ``invoke_mcp`` target by exact virtual name or bare tool name + optional server."""
+    vtools = catalog.virtual_tools
+    server_key = _clean_token(server) if server is not None else None
+    vtool = vtools.get(tool)
+    if vtool is not None:
+        if server_key is not None and vtool.server_name != server_key:
+            return None, f"ERROR: tool {tool!r} belongs to server {vtool.server_name!r}, not {server!r}."
+        return vtool, ""
+    if server_key is not None:
+        matches = [v for v in vtools.values() if v.server_name == server_key and v.tool_name == tool]
+        if len(matches) == 1:
+            return matches[0], ""
+        if len(matches) > 1:
+            names = ", ".join(sorted(v.virtual_name for v in matches))
+            return None, f"ERROR: server {server!r} has multiple tools named {tool!r}: {names}. Use an exact name from search_mcp."
+        return None, f"ERROR: server {server!r} has no tool named {tool!r}. Use search_mcp to find exact names."
+    matches = [v for v in vtools.values() if v.tool_name == tool]
+    if len(matches) == 1:
+        return matches[0], ""
+    if len(matches) > 1:
+        names = ", ".join(sorted(v.virtual_name for v in matches))
+        return None, f"ERROR: tool {tool!r} is ambiguous across servers: {names}. Pass 'server' or use an exact name from search_mcp."
+    return None, f"ERROR: unknown MCP tool {tool!r}. Call search_mcp to discover endpoints, then pass the exact name to invoke_mcp."
+
+
 class _MCPBaseTool(Tool):
     """Base class for pure Sans-I/O MCP management tools."""
 
     optional_reads = {"tool_schemas"}
     writes = {"tool_schemas"}
 
-    def __init__(self, catalog: MCPCatalog | None = None) -> None:
+    def __init__(self, catalog: MCPCatalog | None = None, *, schema_mode: str = "proxy") -> None:
         super().__init__()
         self.catalog = catalog if catalog is not None else MCPCatalog()
+        self.schema_mode = schema_mode
+        proxy_desc = getattr(type(self), "_description_proxy", None)
+        if schema_mode != "native" and proxy_desc is not None:
+            self.description = proxy_desc
+            fn = dict(type(self).schema["function"])
+            fn["description"] = proxy_desc
+            self.schema = {"type": type(self).schema.get("type", "function"), "function": fn}
+
+    def _sync_surface(self, state: State, catalog: MCPCatalog) -> None:
+        if self.schema_mode == "native":
+            _publish_virtual_schemas(state, catalog)
+        else:
+            _remove_owned_endpoints(state)
 
     def _finish_ok(
         self,
@@ -1987,9 +2320,13 @@ class _MCPBaseTool(Tool):
 
 
 class MCPStatusTool(_MCPBaseTool):
-    """Summarize MCP server availability, protocol, discovered/enabled counts, and errors."""
+    """Summarize MCP server availability, protocol, discovered counts, and errors."""
 
     name = "mcp_status"
+    _description_proxy = (
+        "Summarize MCP server availability, protocol, discovered tool counts, "
+        "and actionable errors. Use search_mcp to find endpoint names."
+    )
     description = (
         "Summarize MCP server availability, protocol, discovered/enabled tool counts, "
         "and actionable errors. Use search_mcp to find endpoint names."
@@ -2004,57 +2341,11 @@ class MCPStatusTool(_MCPBaseTool):
     }
 
     def call(self, state: State):
-        outcome = yield MCPStatusRequest(enabled=tuple(sorted(_enabled_names(state))))
+        enabled = tuple(sorted(_enabled_names(state))) if self.schema_mode == "native" else None
+        outcome = yield MCPStatusRequest(enabled=enabled)
         if isinstance(outcome, MCPStatusResult):
             cat = _update_catalog(state, self.catalog, outcome.catalog)
-            _publish_virtual_schemas(state, cat)
-            return outcome.text
-        return str(outcome)
-
-
-class MCPRefreshTool(_MCPBaseTool):
-    """Reload MCP config and schedule catalog discovery without enabling endpoints."""
-
-    name = "mcp_refresh"
-    description = (
-        "Reload MCP config and refresh the catalog without enabling endpoints. "
-        "Returns immediately by default; use search_mcp then enable_mcp_tool to expose selected schemas."
-    )
-    schema = {
-        "type": "function",
-        "function": {
-            "name": "mcp_refresh",
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "server": {
-                        "type": ["string", "null"],
-                        "description": "Optional configured MCP server name to refresh. Omit or null to refresh all servers.",
-                    },
-                    "wait_seconds": {
-                        "type": ["number", "null"],
-                        "description": "Optional small bounded wait for discovery to finish. Defaults to 0 (non-blocking) and is capped at 10 seconds.",
-                    },
-                },
-            },
-        },
-    }
-
-    def call(
-        self,
-        state: State,
-        server: str | None = None,
-        wait_seconds: float | None = None,
-    ):
-        outcome = yield MCPRefreshRequest(
-            server=server or None,
-            force=True,
-            wait_seconds=float(wait_seconds or 0.0),
-        )
-        if isinstance(outcome, MCPRefreshResult):
-            cat = _update_catalog(state, self.catalog, outcome.catalog)
-            _publish_virtual_schemas(state, cat)
+            self._sync_surface(state, cat)
             return outcome.text
         return str(outcome)
 
@@ -2063,6 +2354,11 @@ class SearchMCPTool(_MCPBaseTool):
     """Search configured MCP endpoints by names/descriptions without loading schemas."""
 
     name = "search_mcp"
+    _description_proxy = (
+        "Find configured MCP endpoints by names/descriptions without loading their schemas. "
+        "Discovers missing catalogs with a bounded wait. Call endpoints with invoke_mcp; "
+        "inspect full input schemas with mcp_schema."
+    )
     description = (
         "Find configured MCP endpoints by names/descriptions without loading their schemas. "
         "Discovers missing catalogs with a bounded wait. Enable exact returned names with enable_mcp_tool before calling them."
@@ -2105,13 +2401,14 @@ class SearchMCPTool(_MCPBaseTool):
         )
         if isinstance(outcome, MCPSearchResult):
             cat = _update_catalog(state, self.catalog, outcome.catalog)
-            _publish_virtual_schemas(state, cat)
+            self._sync_surface(state, cat)
             search_result = outcome.result
         elif isinstance(outcome, dict):
             search_result = outcome
         else:
             return str(outcome)
-        return _format_search_result(search_result, _enabled_names(state))
+        enabled = _enabled_names(state) if self.schema_mode == "native" else set()
+        return _format_search_result(search_result, enabled)
 
 
 class EnableMCPTool(_MCPBaseTool):
@@ -2159,6 +2456,147 @@ class EnableMCPTool(_MCPBaseTool):
         mcp_st.enabled_tools = sorted(_enabled_names(state) | set(tool))
         _publish_virtual_schemas(state, cat)
         return _json_dump({"enabled": sorted(set(tool)), "enabled_count": len(mcp_st.enabled_tools)})
+
+
+class MCPSchemaTool(_MCPBaseTool):
+    """Show full input schemas for selected MCP endpoints on demand (proxy mode)."""
+
+    name = "mcp_schema"
+    description = (
+        "Show the full input schemas for selected MCP endpoints. Pass exact names from search_mcp. "
+        "Explicit calls always print the schema and count toward invoke_mcp's once-per-visible-context "
+        "budget so validation errors avoid repeating a schema already in context."
+    )
+    schema = {
+        "type": "function",
+        "function": {
+            "name": "mcp_schema",
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tools": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Exact MCP tool names (as returned by search_mcp).",
+                    },
+                },
+                "required": ["tools"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    def call(self, state: State, tools: Any = None) -> str:
+        if not isinstance(tools, list) or not tools or any(
+            not isinstance(name, str) or not name.strip() for name in tools
+        ):
+            raise MCPError("tools must be a non-empty list of exact endpoint names from search_mcp")
+        cat = _session_catalog(state, self.catalog)
+        blocks: list[str] = []
+        missing: list[str] = []
+        for name in dict.fromkeys(n.strip() for n in tools):
+            vtool = cat.get(name)
+            if vtool is None:
+                missing.append(name)
+                continue
+            params = _tool_parameters(vtool.schema)
+            blocks.append(f"{name} ({vtool.server_name}/{vtool.tool_name}):\n{_json_dump(params)}")
+            _record_schema_dump(state, name, params)
+        if not blocks:
+            return (
+                f"ERROR: Unknown MCP tool(s): {', '.join(missing)}. "
+                "Use search_mcp to discover endpoints, then pass the exact names to mcp_schema."
+            )
+        if missing:
+            blocks.append(f"Unknown MCP tool(s): {', '.join(missing)}. Use search_mcp to find exact names.")
+        return "\n\n".join(blocks)
+
+
+class InvokeMCPTool(_MCPBaseTool):
+    """Invoke one MCP endpoint through a single stable proxy tool (proxy mode)."""
+
+    name = "invoke_mcp"
+    description = (
+        "Invoke one MCP endpoint through a stable proxy. Pass an exact name from search_mcp "
+        "(or a bare tool name with optional 'server') and a JSON object of arguments. "
+        "Arguments are validated against the endpoint schema before dispatch; validation errors "
+        "return the diagnosis and, if not already visible in context, the expected schema."
+    )
+    schema = {
+        "type": "function",
+        "function": {
+            "name": "invoke_mcp",
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tool": {
+                        "type": "string",
+                        "description": "Exact MCP tool name from search_mcp, or a bare tool name (optionally with 'server').",
+                    },
+                    "args": {
+                        "type": "object",
+                        "description": "JSON object of arguments for the endpoint. Defaults to {}.",
+                    },
+                    "server": {
+                        "type": ["string", "null"],
+                        "description": "Optional configured server name to disambiguate a bare tool name.",
+                    },
+                },
+                "required": ["tool"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    def call(self, state: State, tool: Any = None, args: Any = None, server: Any = None):
+        if not isinstance(tool, str) or not tool.strip():
+            raise MCPError("tool must be a non-empty endpoint name from search_mcp")
+        if server is not None and (not isinstance(server, str) or not server.strip()):
+            raise MCPError("server must be a non-empty configured server name or null")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise MCPError(f"args must be a JSON object (got {type(args).__name__})")
+        cat = _session_catalog(state, self.catalog)
+        vtool, error = _resolve_invoke_target(cat, tool.strip(), server.strip() if server else None)
+        if vtool is None:
+            return error
+        params = _tool_parameters(vtool.schema)
+        issues = _validate_tool_args(params, args)
+        if issues:
+            return self._diagnose(state, vtool, params, issues)
+        outcome = yield MCPCallToolRequest(virtual_name=vtool.virtual_name, arguments=dict(args))
+        if isinstance(outcome, MCPCallResult):
+            if outcome.catalog is not None:
+                _update_catalog(state, self.catalog, outcome.catalog)
+            if outcome.is_error and not outcome.text.startswith(("ERROR:", "MCP TOOL ERROR")):
+                return f"ERROR: {outcome.text}"
+            return outcome.text
+        return str(outcome)
+
+    def _diagnose(
+        self,
+        state: State,
+        vtool: MCPVirtualTool,
+        params: dict[str, Any],
+        issues: list[str],
+    ) -> str:
+        lines = [f"ERROR: invoke_mcp arguments for {vtool.server_name}/{vtool.tool_name} do not match the tool schema:"]
+        lines.extend(f"- {issue}" for issue in issues)
+        if _schema_dump_shown(state, vtool.virtual_name, params):
+            lines.append(
+                f"The schema for {vtool.virtual_name!r} is already in the current context; "
+                "review it above or call mcp_schema to re-read it."
+            )
+            return "\n".join(lines)
+        dumped = _json_dump(params)
+        if len(dumped) > _MAX_DUMP_SCHEMA_CHARS:
+            dumped = dumped[:_MAX_DUMP_SCHEMA_CHARS].rstrip() + "\n... [truncated; call mcp_schema for the full schema]"
+        lines.append(f"Schema for {vtool.virtual_name!r}:\n{dumped}")
+        _record_schema_dump(state, vtool.virtual_name, params)
+        return "\n".join(lines)
 
 
 class MCPVirtualToolRouter:
@@ -2293,19 +2731,21 @@ class MCPVirtualToolRouter:
 
 
 class MCPToolSchemaPublisher:
-    """Pure Sans-I/O component publishing enabled virtual MCP schemas after ``SchemaPublisher``.
+    """Pure Sans-I/O component syncing ``state.tool_schemas`` after ``SchemaPublisher``.
 
-    Never performs network I/O or starts MCP servers. Also updates the in-memory
-    catalog on ``MCPCatalogUpdated`` events pushed by ``MCPClientDriver`` and
-    re-syncs on ``SessionRestored``.
+    Never performs network I/O or starts MCP servers. Updates the in-memory
+    catalog on ``MCPCatalogUpdated`` and re-syncs on ``SessionRestored``.
+    In proxy mode it strips any leftover owned endpoint schemas so the frozen
+    control surface stays frozen.
     """
 
     handles = (RenderRequested, TurnSettled, MCPCatalogUpdated, SessionRestored)
     reads = {"tool_schemas"}
     writes = {"tool_schemas"}
 
-    def __init__(self, catalog: MCPCatalog | None = None) -> None:
+    def __init__(self, catalog: MCPCatalog | None = None, *, schema_mode: str = "proxy") -> None:
         self.catalog = catalog if catalog is not None else MCPCatalog()
+        self.schema_mode = schema_mode
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         del emit
@@ -2315,7 +2755,10 @@ class MCPToolSchemaPublisher:
             cat = _session_catalog(state, self.catalog)
             if isinstance(event, SessionRestored) and cat is not self.catalog:
                 cat.update(self.catalog.virtual_tools)
-        _publish_virtual_schemas(state, cat)
+        if self.schema_mode == "native":
+            _publish_virtual_schemas(state, cat)
+        else:
+            _remove_owned_endpoints(state)
 
 
 # ---------------------------------------------------------------------------
@@ -2393,6 +2836,26 @@ def _mcp_server_entry(
     return servers_key, entry, key
 
 
+_MIN_DISCOVERY_INTERVAL_MS = 10_000
+_MAX_DISCOVERY_INTERVAL_MS = 3_600_000
+
+
+def _parse_ms_setting(raw: Any, min_ms: int, max_ms: int, label: str) -> int:
+    try:
+        milliseconds = Decimal(str(raw)) * 1000
+        if (
+            not milliseconds.is_finite()
+            or milliseconds != milliseconds.to_integral_value()
+            or not min_ms <= milliseconds <= max_ms
+        ):
+            raise ValueError
+        return int(milliseconds)
+    except (InvalidOperation, ValueError):
+        raise SettingError(
+            f"{label} must be exact milliseconds between {min_ms} and {max_ms}."
+        ) from None
+
+
 def _get_mcp_setting(box: PluginConfigBox, name: str, field_name: str) -> bool | int:
     doc = box.require_loaded()
     _, entry, key = _mcp_server_entry(doc, name, field_name)
@@ -2401,17 +2864,7 @@ def _get_mcp_setting(box: PluginConfigBox, name: str, field_name: str) -> bool |
         if type(raw) is not bool:
             raise SettingError("MCP enabled must be a boolean.")
         return raw
-    try:
-        milliseconds = Decimal(str(raw)) * 1000
-        if (
-            not milliseconds.is_finite()
-            or milliseconds != milliseconds.to_integral_value()
-            or not 1000 <= milliseconds <= 600000
-        ):
-            raise ValueError
-        return int(milliseconds)
-    except (InvalidOperation, ValueError):
-        raise SettingError("MCP timeout must be exact milliseconds between 1000 and 600000.") from None
+    return _parse_ms_setting(raw, 1000, 600000, "MCP timeout")
 
 
 def _set_mcp_setting(
@@ -2438,6 +2891,35 @@ def _set_mcp_setting(
     box.mutate(ctx, _updater, require_persist=False, tag="mcp_settings")
     if ctx is not None and callable(getattr(ctx, "submit_io", None)):
         ctx.submit_io(MCPSyncCatalogRequest(force=True), tag="mcp_settings")
+
+
+def _get_discovery_interval_ms(box: PluginConfigBox) -> int:
+    doc = box.require_loaded()
+    raw = doc.get("discovery_interval_seconds")
+    if raw is None:
+        raw = _DEFAULT_DISCOVERY_POLL_SECONDS
+    return _parse_ms_setting(
+        raw, _MIN_DISCOVERY_INTERVAL_MS, _MAX_DISCOVERY_INTERVAL_MS, "MCP discovery interval"
+    )
+
+
+def _set_discovery_interval(box: PluginConfigBox, value: Any, ctx: Any) -> None:
+    if type(value) is not int or not _MIN_DISCOVERY_INTERVAL_MS <= value <= _MAX_DISCOVERY_INTERVAL_MS:
+        raise SettingError(
+            "MCP discovery interval must be integer milliseconds between 10000 and 3600000."
+        )
+    new_val = value / 1000
+
+    def _updater(doc: dict[str, Any]) -> dict[str, Any]:
+        doc["discovery_interval_seconds"] = new_val
+        return doc
+
+    box.mutate(ctx, _updater, require_persist=False, tag="mcp_settings")
+    if ctx is not None and callable(getattr(ctx, "submit_io", None)):
+        ctx.submit_io(
+            MCPSyncCatalogRequest(force=True, discovery_interval_seconds=new_val),
+            tag="mcp_settings",
+        )
 
 
 def _mcp_settings() -> list[Setting]:
@@ -2485,6 +2967,23 @@ def _mcp_settings() -> list[Setting]:
                     **bounds,
                 )
             )
+    settings.append(
+        Setting(
+            "mcp.discovery_interval_ms",
+            "Discovery interval (ms)",
+            "int",
+            get=lambda ctx, _box=box: _get_discovery_interval_ms(_box),
+            set=lambda ctx, value, _box=box: _set_discovery_interval(_box, value, ctx),
+            group="MCP",
+            apply="live",
+            help=(
+                "Background re-poll interval for MCP catalogs once an MCP tool is used. "
+                "Changes apply live without connecting to servers on their own."
+            ),
+            min=_MIN_DISCOVERY_INTERVAL_MS,
+            max=_MAX_DISCOVERY_INTERVAL_MS,
+        )
+    )
     return settings
 
 
@@ -2497,8 +2996,11 @@ def mcp_client_feature(
     catalog: MCPCatalog | None = None,
     registry: MCPClientRegistry | None = None,
     include_driver: bool = True,
+    schema_mode: str = "proxy",
 ) -> Feature:
     """Create the Sans-I/O MCP client ``Feature`` and optional ``MCPClientDriver``."""
+    if schema_mode not in {"proxy", "native"}:
+        raise ValueError(f"schema_mode must be 'proxy' or 'native', got {schema_mode!r}")
     shared_catalog = catalog if catalog is not None else MCPCatalog()
     drivers: list[Any] = []
     if include_driver:
@@ -2506,33 +3008,57 @@ def mcp_client_feature(
             drivers.append(lambda _cfg=None, _reg=registry: MCPClientDriver(registry=_reg))
         else:
             drivers.append(lambda _cfg=None: MCPClientDriver())
-    return Feature(
-        name="mcp_client_addon",
-        components=[
-            MCPStatusTool(shared_catalog),
-            MCPRefreshTool(shared_catalog),
-            SearchMCPTool(shared_catalog),
+    if schema_mode == "native":
+        components: list[Any] = [
+            MCPStatusTool(shared_catalog, schema_mode="native"),
+            SearchMCPTool(shared_catalog, schema_mode="native"),
             EnableMCPTool(shared_catalog),
             MCPVirtualToolRouter(shared_catalog),
+            MCPToolSchemaPublisher(shared_catalog, schema_mode="native"),
+        ]
+        order = [Tool, MCPVirtualToolRouter, UnknownToolFallback, SchemaPublisher, MCPToolSchemaPublisher]
+    else:
+        components = [
+            MCPStatusTool(shared_catalog),
+            SearchMCPTool(shared_catalog),
+            MCPSchemaTool(shared_catalog),
+            InvokeMCPTool(shared_catalog),
             MCPToolSchemaPublisher(shared_catalog),
-        ],
-        order=[
-            Tool,
-            MCPVirtualToolRouter,
-            UnknownToolFallback,
-            SchemaPublisher,
-            MCPToolSchemaPublisher,
-        ],
+        ]
+        order = [Tool, UnknownToolFallback, SchemaPublisher, MCPToolSchemaPublisher]
+    return Feature(
+        name="mcp_client_addon",
+        components=components,
+        order=order,
         drivers=drivers,
         durable_state=MCP_CLIENT_DURABLE_SPEC,
     )
 
 
+def _resolve_schema_mode(config: Any = None) -> str:
+    """Resolve tool-surface mode from ``config['mcp']['schema_mode']``, then the MCP config doc."""
+    raw: Any = None
+    if isinstance(config, dict) and isinstance(config.get("mcp"), dict):
+        raw = config["mcp"].get("schema_mode")
+    if raw is None:
+        try:
+            document = _load_config_document(_default_config_path())
+        except Exception:
+            document = {}
+        if isinstance(document, dict):
+            raw = document.get("schema_mode")
+    mode = str(raw or "").strip().lower()
+    if mode in {"proxy", "native"}:
+        return mode
+    if raw is not None and str(raw).strip():
+        log.warning("Unknown MCP schema_mode %r; falling back to 'proxy'", raw)
+    return "proxy"
+
+
 def register_features(builder, *, config):
     """Register MCP settings and Sans-I/O MCP client + driver features."""
-    del config
     builder.add(Feature(name="mcp_settings", components=_mcp_settings(), order=[Setting]))
-    builder.add(mcp_client_feature())
+    builder.add(mcp_client_feature(schema_mode=_resolve_schema_mode(config)))
 
 
 # ---------------------------------------------------------------------------
@@ -2687,7 +3213,6 @@ class _SimMCPWorld:
             for name, cfg in self._servers.items()
         }
         self._call_seq = 0
-        self._refresh_seq = 0
 
     @property
     def virtual_tools(self) -> dict[str, MCPVirtualTool]:
@@ -2714,22 +3239,6 @@ class _SimMCPWorld:
                 parts.append(f"{len((tools or set()) & enabled_set)} enabled")
             lines.append("; ".join(parts))
         return "\n".join(lines) or "No MCP servers configured."
-
-    def refresh(
-        self,
-        *,
-        server: str | None = None,
-        enabled: Iterable[str] | None = None,
-    ) -> str:
-        self._refresh_seq += 1
-        if server:
-            name = _clean_token(server)
-            if name not in self._servers:
-                return (
-                    f"ERROR: unknown MCP server {server!r}. "
-                    f"Configured servers: {', '.join(sorted(self._servers)) or '(none)'}"
-                )
-        return self.status_text(enabled=enabled)
 
     def search_tools(
         self,
@@ -2773,7 +3282,7 @@ class _SimMCPWorld:
         mapping = self._virtual_tools.get(virtual_name)
         if mapping is None:
             return (
-                f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run mcp_refresh and mcp_status.",
+                f"ERROR: unknown MCP virtual tool {virtual_name!r}. Run search_mcp and mcp_status.",
                 True,
             )
         cfg = self._servers.get(mapping.server_name)
@@ -2831,15 +3340,10 @@ def _register_sim_handlers_impl(sim: Any, rng: Any) -> None:
         delay = rng.uniform(0.005, 0.03)
         try:
             if isinstance(req, MCPStatusRequest):
-                text = world.status_text(enabled=set(req.enabled))
+                enabled = set(req.enabled) if req.enabled is not None else None
+                text = world.status_text(enabled=enabled)
                 return SimOutcome(
                     value=MCPStatusResult(text=text, catalog=world.virtual_tools),
-                    delay=delay,
-                )
-            if isinstance(req, MCPRefreshRequest):
-                text = world.refresh(server=req.server, enabled=req.enabled)
-                return SimOutcome(
-                    value=MCPRefreshResult(text=text, catalog=world.virtual_tools),
                     delay=delay,
                 )
             if isinstance(req, MCPSearchRequest):
@@ -2892,25 +3396,56 @@ def _read_enabled_tools(state: State) -> list[Any]:
     return val
 
 
+def _read_schema_dumps(state: State) -> dict[Any, Any]:
+    raw_durable = state.features.get(MCP_CLIENT_DURABLE_SPEC.name)
+    if isinstance(raw_durable, dict):
+        val = raw_durable.get("schema_dumps", {})
+    elif raw_durable is not None and hasattr(raw_durable, "schema_dumps"):
+        val = raw_durable.schema_dumps
+    else:
+        val = {}
+    return val
+
+
+def _fuzz_schema_args(parameters: Any, rng: Any) -> dict[str, Any]:
+    if not isinstance(parameters, dict) or not isinstance(parameters.get("properties"), dict):
+        return {}
+    req = set(parameters.get("required") or ())
+    args: dict[str, Any] = {}
+    for name, spec in parameters["properties"].items():
+        if name not in req and rng.random() < 0.5:
+            continue
+        if not isinstance(spec, dict):
+            continue
+        enum = spec.get("enum")
+        if isinstance(enum, list) and enum:
+            args[name] = rng.choice(enum)
+            continue
+        t = spec.get("type")
+        if isinstance(t, list):
+            t = next((x for x in t if x != "null"), None)
+        args[name] = {
+            "string": rng.choice(["fuzz", "/workspace/app.py"]),
+            "integer": rng.randint(1, 10),
+            "number": float(rng.randint(1, 10)),
+            "boolean": rng.choice([True, False]),
+            "array": [],
+            "object": {},
+        }.get(t)
+    return args
+
+
 def _read_runtime_catalog(state: State) -> Any:
     rt = state.runtime("mcp_client")
     return getattr(rt, "catalog", None) if rt is not None else None
 
 
 def fuzz_tool_args(tool_name: str, rng: Any, state: State) -> dict[str, Any] | None:
-    """Generate schema-valid arguments for MCP management and virtual tools during DST fuzzing."""
+    """Generate arguments for MCP management, proxy, and virtual tools during DST fuzzing."""
     if tool_name == "mcp_status":
         return {}
-    if tool_name == "mcp_refresh":
-        args: dict[str, Any] = {}
-        server = rng.choice([None, None, "filesystem", "git", "docs", "analytics"])
-        if server is not None:
-            args["server"] = server
-        if rng.random() < 0.5:
-            args["wait_seconds"] = rng.choice([0, 0.5, 1.0])
-        return args
     if tool_name == "search_mcp":
-        args = {
+        args: dict[str, Any] = {
             "query": rng.choice(["", "file", "git", "docs", "read", "search", "status"]),
             "limit": rng.choice([5, 10, 20]),
             "offset": rng.choice([0, 0, 1]),
@@ -2919,6 +3454,24 @@ def fuzz_tool_args(tool_name: str, rng: Any, state: State) -> dict[str, Any] | N
         if server is not None:
             args["server"] = server
         return args
+    if tool_name == "mcp_schema":
+        cat = _read_runtime_catalog(state)
+        available = sorted(cat.virtual_tools) if cat is not None and hasattr(cat, "virtual_tools") else []
+        if not available:
+            return {"tools": ["mcp_missing_tool"]}
+        return {"tools": sorted(rng.sample(available, min(len(available), rng.randint(1, 2))))}
+    if tool_name == "invoke_mcp":
+        cat = _read_runtime_catalog(state)
+        vtools = cat.virtual_tools if cat is not None and hasattr(cat, "virtual_tools") else {}
+        available = sorted(vtools)
+        if not available:
+            return {"tool": "mcp_missing_tool"}
+        name = rng.choice(available)
+        args = _fuzz_schema_args(_tool_parameters(vtools[name].schema), rng)
+        if args and rng.random() < 0.25:
+            victim = rng.choice(sorted(args))
+            del args[victim]
+        return {"tool": name, "args": args}
     if tool_name == "enable_mcp_tool":
         cat = _read_runtime_catalog(state)
         vtools = cat.virtual_tools if cat is not None and hasattr(cat, "virtual_tools") else {}
@@ -2973,11 +3526,25 @@ def check_invariants(session: Any) -> None:
         f"MCPClientState.enabled_tools cannot contain reserved control names: {enabled_list!r}"
     )
 
+    dumps = _read_schema_dumps(state)
+    assert isinstance(dumps, dict), f"MCPClientState.schema_dumps must be a dict, got {type(dumps).__name__}"
+    for dump_name, rec in dumps.items():
+        assert isinstance(dump_name, str) and dump_name, f"Invalid schema_dumps key: {dump_name!r}"
+        assert isinstance(rec, dict), f"schema_dumps[{dump_name!r}] must be a dict: {rec!r}"
+        idx = rec.get("entry")
+        h = rec.get("hash")
+        assert isinstance(idx, int) and not isinstance(idx, bool) and idx >= -1, (
+            f"schema_dumps[{dump_name!r}]['entry'] must be int >= -1: {idx!r}"
+        )
+        assert isinstance(h, str) and h, f"schema_dumps[{dump_name!r}]['hash'] must be nonempty str: {h!r}"
+
     enabled_set = set(enabled_list)
     tool_schemas = getattr(state, "tool_schemas", None) or {}
+    is_proxy = "invoke_mcp" in tool_schemas
     for name, entry in tool_schemas.items():
         if not _owns_endpoint(entry):
             continue
+        assert not is_proxy, f"MCP virtual endpoint {name!r} leaked onto frozen proxy tool surface"
         assert name in enabled_set, (
             f"MCP virtual endpoint {name!r} leaked into state.tool_schemas without being enabled"
         )

@@ -35,14 +35,14 @@ try:
     pipeline = (
         PipelineBuilder()
         .add(core_feature(batch_deadline_s=None))
-        .add(mcp.mcp_client_feature(catalog=shared_catalog, include_driver=False))
+        .add(mcp.mcp_client_feature(catalog=shared_catalog, include_driver=False, schema_mode="native"))
         .build()
     )
     session = Session(pipeline=pipeline)
     session.ensure_initialized()
     session.render()
     before = len(session.state.tool_schemas)
-    assert before == 4, session.state.tool_schemas.keys()
+    assert before == 3, session.state.tool_schemas.keys()
     found = registry.search_tools(server=args.server, limit=3)
     assert found["matches"]
     selected = found["matches"][0]["name"]
@@ -62,7 +62,7 @@ try:
     call = session.state.last_tool_calls[-1]
     assert not call.error, call.result
     after = len(session.state.tool_schemas)
-    assert after == 5 and selected in session.state.tool_schemas
+    assert after == 4 and selected in session.state.tool_schemas
     assert set(catalog) & session.state.tool_schemas.keys() == {selected}
     client = registry._clients[args.server]
     print(json.dumps({
