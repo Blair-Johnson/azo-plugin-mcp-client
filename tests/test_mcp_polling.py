@@ -46,13 +46,15 @@ class BackgroundPollingTests(unittest.TestCase):
         return reg, loads, polls
 
     def test_polling_is_deferred_until_first_mcp_tool_call(self):
-        reg, _, polls = self._stub_registry()
+        reg, loads, polls = self._stub_registry()
+        reg._poll_interval_seconds = 0.05
         session, _, driver = build_mcp_session(reg, batch_deadline_s=None, schema_mode="proxy")
         with Runtime(session, drivers=[driver]) as rt:
             session.render()
             time.sleep(0.05)
             # No polling thread or discovery until an MCP tool is actually used.
             self.assertIsNone(reg._poll_thread)
+            self.assertFalse(reg._initial_discovery_done)
             self.assertEqual(polls, [])
 
             rt.post(InputReceived(message={
@@ -62,6 +64,8 @@ class BackgroundPollingTests(unittest.TestCase):
             }))
             self.assertTrue(rt.step_once(timeout=1.0))
             self.assertTrue(rt.step_once(timeout=2.0))
+            self.assertTrue(reg._initial_discovery_done)
+            self.assertIn(True, loads)
             thread = reg._poll_thread
             self.assertIsNotNone(thread)
             self.assertTrue(thread.daemon)
@@ -263,8 +267,17 @@ class BackgroundPollingTests(unittest.TestCase):
                         "tool_calls": [{"id": "tc_s", "type": "function", "function": {"name": "mcp_status", "arguments": "{}"}}],
                     }))
                     self.assertTrue(rt.step_once(timeout=1.0))
-                    self.assertTrue(rt.step_once(timeout=2.0))
-                    self.assertTrue(_wait_until(lambda: len(reg.virtual_tools) == 2, timeout=10.0))
+                    # Discovery emits MCPCatalogUpdated and MCPStatusRequest emits IoCompleted.
+                    for _ in range(5):
+                        if session.state.last_tool_calls:
+                            break
+                        rt.step_once(timeout=5.0)
+                    self.assertTrue(session.state.last_tool_calls)
+                    tc = session.state.last_tool_calls[-1]
+                    self.assertFalse(tc.error, tc.result)
+                    self.assertIn("fake: connected", tc.result)
+                    self.assertIn("2 tools", tc.result)
+                    self.assertEqual(len(reg.virtual_tools), 2)
                     self.assertEqual(session.state.tool_schemas, surface_before)
 
 

@@ -12,9 +12,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from agent_utils.core.events import InputReceived, SessionRestored
+from agent_utils.core.events import InputReceived, IoFailed, IoInterrupted, SessionRestored, TurnSettled
 from agent_utils.core.state import Entry
+from agent_utils.features.interrupts import interrupts_feature
 from agent_utils.runtime.loop import Runtime
+from agent_utils.runtime.simulation import SimOutcome, SimulationRuntime
 from agent_utils.storage.serialization import capture_session_document, restore_session_document
 
 from test_mcp_gating import build_mcp_session, mcp, run_tool_call, tool
@@ -406,7 +408,8 @@ class MCPAttachmentTests(unittest.TestCase):
 
         res = run_tool_call(session, driver, "invoke_mcp", tool="mcp_chrome_take_screenshot", args={})
         self.assertFalse(res.error, res.result)
-        self.assertIn("attached image:", res.result)
+        self.assertIn("attached image: chrome_take_screenshot.png (image/png", res.result)
+        self.assertNotIn("chrome_take_screenshot_2", res.result)
         self.assertNotIn("omitted", res.result)
         self.assertNotIn(self.png_b64, res.result)
 
@@ -506,6 +509,346 @@ class MCPAttachmentTests(unittest.TestCase):
         self.assertIn("not a valid image/png", text)
         self.assertIn("unsupported or missing media type", text)
         self.assertNotIn(fake_b64, text)
+
+    def test_attachment_filename_omits_suffix_for_single_binary_and_numbers_multi_binary(self):
+        mapping = self.registry.virtual_tools["mcp_chrome_take_screenshot"]
+        # Single binary block following a text block omits numeric suffix.
+        text_single, atts_single = mcp._extract_call_result(mapping, {
+            "content": [
+                {"type": "text", "text": "Captured screenshot."},
+                {"type": "image", "data": self.png_b64, "mimeType": "image/png"},
+            ]
+        })
+        self.assertEqual([a.filename for a in atts_single], ["chrome_take_screenshot.png"])
+        self.assertIn("chrome_take_screenshot.png", text_single)
+
+        # Multiple binary blocks in one tool call use 1-based binary ordinals (_1, _2).
+        wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt ").decode("ascii")
+        text_multi, atts_multi = mcp._extract_call_result(mapping, {
+            "content": [
+                {"type": "text", "text": "Captured media."},
+                {"type": "image", "data": self.png_b64, "mimeType": "image/png"},
+                {"type": "audio", "data": wav_b64, "mimeType": "audio/wav"},
+            ]
+        })
+        self.assertEqual(
+            [a.filename for a in atts_multi],
+            ["chrome_take_screenshot_1.png", "chrome_take_screenshot_2.wav"],
+        )
+        self.assertIn("chrome_take_screenshot_1.png", text_multi)
+        self.assertIn("chrome_take_screenshot_2.wav", text_multi)
+
+
+class MCPLazyInitAndDeadlineDetachTests(unittest.TestCase):
+    def setUp(self):
+        self.png = _tiny_png_bytes()
+        self.png_b64 = base64.b64encode(self.png).decode("ascii")
+        self.scan_vtool = mcp.MCPVirtualTool(
+            virtual_name="mcp_strict_scan",
+            server_name="strict",
+            tool_name="scan",
+            schema={
+                "type": "function",
+                "function": {
+                    "name": "mcp_strict_scan",
+                    "description": "[MCP:strict/scan] Strict scan tool",
+                    "parameters": strict_tool()["inputSchema"],
+                },
+            },
+            description="Strict scan tool",
+        )
+        self.shot_vtool = mcp.MCPVirtualTool(
+            virtual_name="mcp_chrome_take_screenshot",
+            server_name="chrome",
+            tool_name="take_screenshot",
+            schema={
+                "type": "function",
+                "function": {
+                    "name": "mcp_chrome_take_screenshot",
+                    "description": "[MCP:chrome/take_screenshot] Capture viewport",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            description="Capture viewport",
+        )
+        self.discovered_catalog = {
+            "mcp_strict_scan": self.scan_vtool,
+            "mcp_chrome_take_screenshot": self.shot_vtool,
+        }
+
+    def _vision_config(self) -> dict:
+        return {
+            "llm": {
+                "default_model": "vision-local",
+                "models": {
+                    "vision-local": {
+                        "harness": {
+                            "api": "completions",
+                            "capabilities": {"blob_media_types": ["image/png", "image/jpeg"]},
+                        },
+                        "openai": {"request": {"model": "vision-local"}},
+                    }
+                },
+            }
+        }
+
+    def _make_sim_session(
+        self,
+        *,
+        schema_mode: str = "proxy",
+        batch_deadline_s: float | None = 1.5,
+        with_attachments: bool = False,
+        catalog_tools: dict | None = None,
+    ):
+        from agent_zoo.features.attachments import attachments_feature
+
+        extras = [interrupts_feature()]
+        if with_attachments:
+            extras.append(attachments_feature(self._vision_config()))
+        session, catalog, _ = build_mcp_session(
+            catalog=mcp.MCPCatalog(catalog_tools),
+            extra_features=extras,
+            batch_deadline_s=batch_deadline_s,
+            schema_mode=schema_mode,
+        )
+        if with_attachments:
+            session.state.active_model = "vision-local"
+        return session, catalog
+
+    @staticmethod
+    def _assistant_call(name: str, args: dict, call_id: str = "tc_1") -> InputReceived:
+        return InputReceived(message={
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }],
+        })
+
+    def _sim_handler(
+        self,
+        *,
+        init_delay: float = 0.05,
+        exec_delay: float = 0.05,
+        call_attachments: tuple = (),
+        seen: list | None = None,
+    ):
+        def handler(_op_id, req, _sim):
+            if seen is not None:
+                seen.append(type(req).__name__)
+            if isinstance(req, mcp.MCPInitRequest):
+                return SimOutcome(value=mcp.MCPInitResult(catalog=self.discovered_catalog), delay=init_delay)
+            if isinstance(req, mcp.MCPStatusRequest):
+                return SimOutcome(
+                    value=mcp.MCPStatusResult(
+                        text="chrome: connected (MCP 2026-07-28); 1 tool\nstrict: connected (MCP 2026-07-28); 1 tool",
+                        catalog=self.discovered_catalog,
+                    ),
+                    delay=init_delay,
+                )
+            if isinstance(req, mcp.MCPSearchRequest):
+                return SimOutcome(
+                    value=mcp.MCPSearchResult(
+                        result={
+                            "matches": [{
+                                "name": "mcp_chrome_take_screenshot",
+                                "server": "chrome",
+                                "tool": "take_screenshot",
+                                "description": "Capture viewport",
+                            }],
+                            "total": 1,
+                            "next_offset": None,
+                            "discovery": {"chrome": "ok: 1 tool(s)"},
+                            "config_error": None,
+                        },
+                        catalog=self.discovered_catalog,
+                    ),
+                    delay=init_delay,
+                )
+            if isinstance(req, mcp.MCPCallToolRequest):
+                return SimOutcome(
+                    value=mcp.MCPCallResult(
+                        text=f"MCP TOOL RESULT: {req.virtual_name}\nargs={json.dumps(req.arguments, sort_keys=True)}",
+                        catalog=self.discovered_catalog,
+                        attachments=call_attachments,
+                    ),
+                    delay=exec_delay,
+                )
+            raise AssertionError(f"Unexpected request: {req!r}")
+
+        return handler
+
+    def test_cold_start_all_bundled_tools_complete_synchronously_within_deadline(self):
+        cases = [
+            ("proxy", "mcp_status", {}, "chrome: connected"),
+            ("proxy", "search_mcp", {"query": "screenshot"}, "mcp_chrome_take_screenshot"),
+            ("proxy", "mcp_schema", {"tools": ["mcp_strict_scan"]}, "SCHEMA_SENTINEL_TARGET"),
+            ("proxy", "invoke_mcp", {"tool": "mcp_chrome_take_screenshot", "args": {}}, "MCP TOOL RESULT:"),
+            ("native", "enable_mcp_tool", {"tool": ["mcp_chrome_take_screenshot"]}, '"enabled_count": 1'),
+        ]
+        for mode, tool_name, args, expected in cases:
+            with self.subTest(mode=mode, tool=tool_name):
+                seen: list[str] = []
+                session, _ = self._make_sim_session(schema_mode=mode, batch_deadline_s=1.5)
+                sim = SimulationRuntime(session)
+                sim.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=0.1, exec_delay=0.1, seen=seen))
+                sim.inject(self._assistant_call(tool_name, args))
+                sim.run_until_idle()
+                tc = session.state.last_tool_calls[-1]
+                self.assertFalse(tc.error, tc.result)
+                self.assertIn(expected, tc.result)
+                self.assertEqual(session.state.pending_interrupts, [])
+                self.assertFalse(any(e.system_generated for e in session.state.entries))
+                self.assertTrue(seen)
+
+    def test_slow_init_detaches_and_auto_notifies_for_all_bundled_tools(self):
+        cases = [
+            ("proxy", "mcp_status", {}, "chrome: connected"),
+            ("proxy", "search_mcp", {"query": "screenshot"}, "mcp_chrome_take_screenshot"),
+            ("proxy", "mcp_schema", {"tools": ["mcp_strict_scan"]}, "SCHEMA_SENTINEL_TARGET"),
+            ("proxy", "invoke_mcp", {"tool": "mcp_strict_scan", "args": {"target": "/bin/ls"}}, "MCP TOOL RESULT: mcp_strict_scan"),
+            ("native", "enable_mcp_tool", {"tool": ["mcp_chrome_take_screenshot"]}, '"enabled_count": 1'),
+        ]
+        for mode, tool_name, args, expected in cases:
+            with self.subTest(mode=mode, tool=tool_name):
+                session, _ = self._make_sim_session(schema_mode=mode, batch_deadline_s=0.5)
+                sim = SimulationRuntime(session)
+                sim.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=1.2, exec_delay=0.2))
+                sim.inject(self._assistant_call(tool_name, args))
+                sim.run_until_idle()
+
+                tc = session.state.last_tool_calls[-1]
+                self.assertFalse(tc.error, tc.result)
+                self.assertIn("initializing", tc.result.lower())
+                self.assertIn("interrupt", tc.result.lower())
+
+                interrupt_entries = [e for e in session.state.entries if e.system_generated and e.role == "user"]
+                self.assertEqual(len(interrupt_entries), 1, session.state.entries)
+                text = interrupt_entries[0].messages[0]["content"]
+                self.assertIn("[MCP background result:", text)
+                self.assertIn(expected, text)
+                if mode == "native" and tool_name == "enable_mcp_tool":
+                    self.assertIn("mcp_chrome_take_screenshot", session.state.tool_schemas)
+
+    def test_slow_init_invoke_mcp_validation_error_interrupts_without_dispatching_call(self):
+        seen: list[str] = []
+        session, _ = self._make_sim_session(schema_mode="proxy", batch_deadline_s=0.5)
+        sim = SimulationRuntime(session)
+        sim.register_handler(mcp.MCPRequest, self._sim_handler(init_delay=1.2, exec_delay=0.1, seen=seen))
+        sim.inject(self._assistant_call("invoke_mcp", {"tool": "mcp_strict_scan", "args": {"mode": "fast"}}))
+        sim.run_until_idle()
+
+        self.assertEqual(seen, ["MCPInitRequest"])
+        interrupt_entries = [e for e in session.state.entries if e.system_generated and e.role == "user"]
+        self.assertEqual(len(interrupt_entries), 1)
+        text = interrupt_entries[0].messages[0]["content"]
+        self.assertIn("do not match the tool schema", text)
+        self.assertIn("SCHEMA_SENTINEL_TARGET", text)
+
+    def test_slow_exec_detaches_and_attaches_media_to_interrupt_entry_proxy_and_native(self):
+        png_att = mcp.MCPAttachment(media_type="image/png", data=self.png, filename="chrome_take_screenshot.png")
+        for mode, tool_name, args in (
+            ("proxy", "invoke_mcp", {"tool": "mcp_chrome_take_screenshot", "args": {}}),
+            ("native", "mcp_chrome_take_screenshot", {}),
+        ):
+            with self.subTest(mode=mode):
+                session, _ = self._make_sim_session(
+                    schema_mode=mode,
+                    batch_deadline_s=0.5,
+                    with_attachments=True,
+                    catalog_tools=self.discovered_catalog,
+                )
+                if mode == "native":
+                    session.state.durable(mcp.MCP_CLIENT_DURABLE_SPEC).enabled_tools = ["mcp_chrome_take_screenshot"]
+                    session.render()
+                mcp._mcp_runtime(session.state, mcp.MCPCatalog()).initialized = True
+                sim = SimulationRuntime(session)
+                sim.register_handler(
+                    mcp.MCPRequest,
+                    self._sim_handler(init_delay=0.05, exec_delay=1.2, call_attachments=(png_att,)),
+                )
+                sim.inject(self._assistant_call(tool_name, args))
+                sim.run_until_idle()
+
+                tc = session.state.last_tool_calls[-1]
+                self.assertFalse(tc.error, tc.result)
+                self.assertIn("still running in the background", tc.result.lower())
+                self.assertIn("interrupt", tc.result.lower())
+
+                interrupt_entries = [e for e in session.state.entries if e.system_generated and e.role == "user"]
+                self.assertEqual(len(interrupt_entries), 1)
+                session.render()
+                user_msgs = [m for m in session.state.rendered_messages if m.get("role") == "user"]
+                self.assertEqual(len(user_msgs), 1)
+                self.assertIsInstance(user_msgs[0]["content"], list)
+                img_parts = [p for p in user_msgs[0]["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
+                self.assertEqual(len(img_parts), 1)
+                self.assertTrue(img_parts[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_deferred_interrupt_attachments_bind_when_turn_settles(self):
+        png_att = mcp.MCPAttachment(media_type="image/png", data=self.png, filename="chrome_take_screenshot.png")
+        session, _ = self._make_sim_session(
+            schema_mode="proxy",
+            batch_deadline_s=0.5,
+            with_attachments=True,
+            catalog_tools=self.discovered_catalog,
+        )
+        # Seed an assistant entry and mark active_llm so InterruptDelivery defers on InterruptQueued.
+        session.state.entries.append(Entry(messages=[{"role": "assistant", "content": "working"}], index=0, step=1))
+        session.state.active_llm = "op_llm"
+        rt = mcp._mcp_runtime(session.state, mcp.MCPCatalog())
+        rt.initialized = True
+        op_bg = session.state.io.submit(
+            mcp.MCPCallToolRequest(virtual_name="mcp_chrome_take_screenshot", arguments={}),
+            tag="tool",
+        )
+        rt.detached_ops[op_bg] = {
+            "tool": "invoke_mcp",
+            "args": {"tool": "mcp_chrome_take_screenshot"},
+            "virtual_name": "mcp_chrome_take_screenshot",
+            "phase": "exec",
+            "schema_mode": "proxy",
+        }
+        from agent_utils.core.events import IoCompleted
+
+        session.step(IoCompleted(
+            op_id=op_bg,
+            value=mcp.MCPCallResult(text="MCP TOOL RESULT: chrome/take_screenshot", attachments=(png_att,)),
+        ))
+        # Not delivered yet while active_llm is set; pending attachment links wait safely.
+        self.assertEqual(len(session.state.pending_interrupts), 1)
+        self.assertEqual(len(rt.pending_interrupt_attachments), 1)
+
+        # Once LLM finishes and TurnSettled fires, InterruptDelivery delivers & attachments bind.
+        session.state.active_llm = None
+        session.step(TurnSettled())
+        self.assertEqual(session.state.pending_interrupts, [])
+        self.assertEqual(rt.pending_interrupt_attachments, [])
+        session.render()
+        user_msgs = [m for m in session.state.rendered_messages if m.get("role") == "user"]
+        self.assertEqual(len(user_msgs), 1)
+        self.assertTrue(any(isinstance(p, dict) and p.get("type") == "image_url" for p in user_msgs[0]["content"]))
+
+    def test_detached_failure_and_interrupted_interrupts_respect_shutdown(self):
+        session, _ = self._make_sim_session(schema_mode="proxy", batch_deadline_s=0.5)
+        session.state.entries.append(Entry(messages=[{"role": "assistant", "content": "waiting"}], index=0, step=1))
+        rt = mcp._mcp_runtime(session.state, mcp.MCPCatalog())
+        op_fail = session.state.io.submit(mcp.MCPSearchRequest(query="x"), tag="tool")
+        rt.detached_ops[op_fail] = {"tool": "search_mcp", "args": {"query": "x"}, "phase": "init", "schema_mode": "proxy"}
+        session.step(IoFailed(op_id=op_fail, error=RuntimeError("boom")))
+        interrupt_entries = [e for e in session.state.entries if e.system_generated and e.role == "user"]
+        self.assertEqual(len(interrupt_entries), 1)
+        self.assertIn("[MCP background error: search_mcp(query='x')]", interrupt_entries[0].messages[0]["content"])
+        self.assertIn("boom", interrupt_entries[0].messages[0]["content"])
+
+        # Shutdown suppresses spurious interrupted notifications.
+        session.state.shutdown = True
+        op_shut = session.state.io.submit(mcp.MCPStatusRequest(), tag="tool")
+        rt.detached_ops[op_shut] = {"tool": "mcp_status", "args": {}, "phase": "init", "schema_mode": "proxy"}
+        session.step(IoInterrupted(op_id=op_shut, reason="quiesce:terminate"))
+        self.assertEqual(session.state.pending_interrupts, [])
 
 
 if __name__ == "__main__":
