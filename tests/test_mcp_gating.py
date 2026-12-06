@@ -287,7 +287,7 @@ class GatingTests(unittest.TestCase):
         self.assertEqual(self._enabled(second), [])
 
     def test_legacy_eager_schemas_removed_without_enabling(self):
-        publisher = mcp.MCPToolSchemaPublisher(self.catalog)
+        publisher = mcp.MCPToolSchemaPublisher(self.catalog, schema_mode="native")
         state = State()
         state.durable(mcp.MCP_CLIENT_DURABLE_SPEC).enabled_tools = []
         state.tool_schemas = {

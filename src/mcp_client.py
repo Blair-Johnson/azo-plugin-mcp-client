@@ -1,7 +1,8 @@
 """Userspace MCP client addon for agent-zoo (Sans-I/O event-driven architecture).
 
-This plugin discovers MCP tools into a searchable catalog via eager background
-polling (with ``search_mcp`` as a bounded lazy fallback). By default it exposes
+This plugin discovers MCP tools into a searchable catalog via deferred
+background polling (started once an MCP tool is used, with ``search_mcp`` as a
+bounded lazy fallback). By default it exposes
 a frozen proxy tool surface (``mcp_status``, ``search_mcp``, ``mcp_schema``,
 ``invoke_mcp``) that never mutates ``state.tool_schemas`` mid-session, keeping
 provider prompt-cache prefixes stable. Setting ``"schema_mode": "native"`` in
@@ -1336,7 +1337,9 @@ class MCPClientRegistry:
     def _load_config(self, force: bool = False) -> None:
         catalog_snapshot: dict[str, MCPVirtualTool] | None = None
         interval_changed = False
+        from_poller = False
         with self._lock:
+            from_poller = threading.current_thread() is self._poll_thread
             now = time.monotonic()
             if not force and now - self._last_config_check < _CONFIG_POLL_SECONDS:
                 return
@@ -1385,7 +1388,7 @@ class MCPClientRegistry:
 
         for client in clients_to_close:
             client.close()
-        if interval_changed:
+        if interval_changed and not from_poller:
             self._poll_wake.set()
         if catalog_snapshot is not None:
             self._emit_catalog_change(catalog_snapshot)
@@ -1396,7 +1399,6 @@ class MCPClientRegistry:
         with self._lock:
             changed = interval != self._poll_interval_seconds
             self._poll_interval_seconds = interval
-            self._config_mtime_ns = None
         if changed:
             self._poll_wake.set()
 
@@ -1419,6 +1421,12 @@ class MCPClientRegistry:
     def _poll_loop(self, immediate: bool = True) -> None:
         first = True
         if not immediate:
+            try:
+                self._load_config(force=False)
+            except Exception:
+                log.debug("MCP background config load failed", exc_info=True)
+            if self._poll_stop.is_set():
+                return
             with self._lock:
                 interval = self._poll_interval_seconds
             self._poll_wake.wait(timeout=interval)
@@ -1427,8 +1435,6 @@ class MCPClientRegistry:
         while not self._poll_stop.is_set():
             try:
                 self._load_config(force=first)
-                if first:
-                    self._poll_wake.clear()
                 if self._poll_stop.is_set():
                     return
                 self._discover_all()
@@ -2071,14 +2077,18 @@ def _publish_virtual_schemas(state: State, catalog: MCPCatalog) -> None:
 # Proxy-mode helpers: schema visibility, argument validation, target resolution
 # ---------------------------------------------------------------------------
 
+def _entry_index(entry: Any, pos: int) -> int:
+    try:
+        return int(getattr(entry, "index", pos))
+    except (TypeError, ValueError):
+        return pos
+
+
 def _current_entry_index(state: State) -> int:
     entries = getattr(state, "entries", None) or []
     if not entries:
         return -1
-    try:
-        return int(getattr(entries[-1], "index", len(entries) - 1))
-    except (TypeError, ValueError):
-        return len(entries) - 1
+    return _entry_index(entries[-1], len(entries) - 1)
 
 
 def _current_turn(state: State) -> int:
@@ -2120,8 +2130,20 @@ def _latest_applicable_handoff(state: State) -> Any | None:
 
 def _schema_dump_visible(state: State, entry_index: int) -> bool:
     """True while a schema dumped at ``entry_index`` remains in the rendered context."""
+    if entry_index < 0:
+        return False
     entries = getattr(state, "entries", None) or []
-    if 0 <= entry_index < len(entries) and getattr(entries[entry_index], "forgotten", False):
+    matched = next(
+        (entry for pos, entry in enumerate(entries) if _entry_index(entry, pos) == entry_index),
+        None,
+    )
+    if matched is None or getattr(matched, "forgotten", False):
+        return False
+    tool_calls = getattr(matched, "tool_calls", None) or ()
+    if not any(
+        getattr(tc, "name", None) in {"mcp_schema", "invoke_mcp"} and getattr(tc, "result", None) is not None
+        for tc in tool_calls
+    ):
         return False
     doc = _latest_applicable_handoff(state)
     if doc is None:
@@ -2147,6 +2169,13 @@ def _tool_parameters(schema: Any) -> dict[str, Any]:
         if isinstance(schema.get("parameters"), dict):
             return schema["parameters"]
     return {"type": "object", "properties": {}}
+
+
+def _safe_json_dump(value: Any) -> str:
+    try:
+        return _json_dump(value)
+    except (TypeError, ValueError, RecursionError):
+        return _brief(repr(value), _MAX_DUMP_SCHEMA_CHARS)
 
 
 def _schema_fingerprint(parameters: Any) -> str:
@@ -2235,7 +2264,9 @@ def _validate_tool_args(parameters: Any, args: Any) -> list[str]:
         issues = _fallback_validate_args(parameters, args)
     else:
         try:
-            validator = jsonschema.validators.validator_for(parameters)(parameters)
+            validator_cls = jsonschema.validators.validator_for(parameters)
+            validator_cls.check_schema(parameters)
+            validator = validator_cls(parameters)
             errs = sorted(
                 validator.iter_errors(args),
                 key=lambda e: ([str(p) for p in e.absolute_path], str(e.validator), str(e.message)),
@@ -2462,6 +2493,7 @@ class MCPSchemaTool(_MCPBaseTool):
     """Show full input schemas for selected MCP endpoints on demand (proxy mode)."""
 
     name = "mcp_schema"
+    writes: set[str] = set()
     description = (
         "Show the full input schemas for selected MCP endpoints. Pass exact names from search_mcp. "
         "Explicit calls always print the schema and count toward invoke_mcp's once-per-visible-context "
@@ -2501,7 +2533,7 @@ class MCPSchemaTool(_MCPBaseTool):
                 missing.append(name)
                 continue
             params = _tool_parameters(vtool.schema)
-            blocks.append(f"{name} ({vtool.server_name}/{vtool.tool_name}):\n{_json_dump(params)}")
+            blocks.append(f"{name} ({vtool.server_name}/{vtool.tool_name}):\n{_safe_json_dump(params)}")
             _record_schema_dump(state, name, params)
         if not blocks:
             return (
@@ -2517,6 +2549,7 @@ class InvokeMCPTool(_MCPBaseTool):
     """Invoke one MCP endpoint through a single stable proxy tool (proxy mode)."""
 
     name = "invoke_mcp"
+    writes: set[str] = set()
     description = (
         "Invoke one MCP endpoint through a stable proxy. Pass an exact name from search_mcp "
         "(or a bare tool name with optional 'server') and a JSON object of arguments. "
@@ -2591,7 +2624,7 @@ class InvokeMCPTool(_MCPBaseTool):
                 "review it above or call mcp_schema to re-read it."
             )
             return "\n".join(lines)
-        dumped = _json_dump(params)
+        dumped = _safe_json_dump(params)
         if len(dumped) > _MAX_DUMP_SCHEMA_CHARS:
             dumped = dumped[:_MAX_DUMP_SCHEMA_CHARS].rstrip() + "\n... [truncated; call mcp_schema for the full schema]"
         lines.append(f"Schema for {vtool.virtual_name!r}:\n{dumped}")
@@ -2914,7 +2947,15 @@ def _set_discovery_interval(box: PluginConfigBox, value: Any, ctx: Any) -> None:
         doc["discovery_interval_seconds"] = new_val
         return doc
 
-    box.mutate(ctx, _updater, require_persist=False, tag="mcp_settings")
+    def _on_rollback(prev_doc: dict[str, Any]) -> None:
+        if ctx is not None and callable(getattr(ctx, "submit_io", None)):
+            prev_interval = _parse_discovery_interval(prev_doc.get("discovery_interval_seconds"))
+            ctx.submit_io(
+                MCPSyncCatalogRequest(force=True, discovery_interval_seconds=prev_interval),
+                tag="mcp_settings",
+            )
+
+    box.mutate(ctx, _updater, on_rollback=_on_rollback, require_persist=False, tag="mcp_settings")
     if ctx is not None and callable(getattr(ctx, "submit_io", None)):
         ctx.submit_io(
             MCPSyncCatalogRequest(force=True, discovery_interval_seconds=new_val),

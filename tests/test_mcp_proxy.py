@@ -9,7 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from agent_utils.core.events import SessionRestored
+from agent_utils.core.events import InputReceived, SessionRestored
+from agent_utils.core.state import Entry
+from agent_utils.runtime.loop import Runtime
 from agent_utils.storage.serialization import capture_session_document, restore_session_document
 
 from test_mcp_gating import build_mcp_session, mcp, run_tool_call, tool
@@ -169,6 +171,65 @@ class ProxySurfaceTests(unittest.TestCase):
         self.assertTrue(r5.error)
         self.assertIn("SCHEMA_SENTINEL_FMT", r5.result)
 
+    def test_schema_dump_visibility_handles_undo_sparse_index_and_reuse(self):
+        r1 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        self.assertIn("SCHEMA_SENTINEL_TARGET", r1.result)
+        idx = self._dumps()["mcp_strict_scan"]["entry"]
+
+        # /undo truncating entries below the recorded index invalidates visibility.
+        self.session.state.entries = self.session.state.entries[:idx]
+        r2 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        self.assertIn("SCHEMA_SENTINEL_TARGET", r2.result)
+
+        # Reused index occupied by an unrelated user entry does not suppress dump.
+        self.session.state.entries = [Entry(messages=[{"role": "user", "content": "hi"}], index=idx, step=1)]
+        self._dumps()["mcp_strict_scan"]["entry"] = idx
+        r3 = self._call("invoke_mcp", tool="mcp_strict_scan", args={})
+        self.assertIn("SCHEMA_SENTINEL_TARGET", r3.result)
+
+        # Sparse / non-positional Entry.index is matched by Entry.index, not list pos.
+        last_entry = self.session.state.entries[-1]
+        last_entry.index = 99
+        self._dumps()["mcp_strict_scan"]["entry"] = 99
+        self.assertNotIn("SCHEMA_SENTINEL_TARGET", self._call("invoke_mcp", tool="mcp_strict_scan", args={}).result)
+        last_entry.forgotten = True
+        self.assertIn("SCHEMA_SENTINEL_TARGET", self._call("invoke_mcp", tool="mcp_strict_scan", args={}).result)
+
+    def test_large_schema_dump_is_truncated_in_invoke_diagnose(self):
+        huge = {
+            "name": "huge",
+            "description": "Huge schema tool",
+            "inputSchema": {
+                "type": "object",
+                "properties": {f"field_{i}": {"type": "string", "description": "x" * 200} for i in range(150)},
+                "required": ["field_0"],
+            },
+        }
+        self.registry._install_virtual_tools("strict", [huge])
+        self.catalog.update(self.registry.virtual_tools)
+        res = self._call("invoke_mcp", tool="mcp_strict_huge", args={})
+        self.assertTrue(res.error)
+        self.assertIn("truncated; call mcp_schema for the full schema", res.result)
+
+    def test_invoke_mcp_end_to_end_through_runtime(self):
+        self.registry._clients["rea"].call_tool.return_value = {"content": [{"type": "text", "text": "rt-ok"}]}
+        with Runtime(self.session, drivers=[self.driver]) as rt:
+            self.assertTrue(rt.step_once(timeout=1.0))  # initial MCPCatalogUpdated from driver.start()
+            rt.post(InputReceived(message={
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "tc_inv",
+                    "type": "function",
+                    "function": {"name": "invoke_mcp", "arguments": json.dumps({"tool": "mcp_rea_inspect", "args": {"path": "/z"}})},
+                }],
+            }))
+            self.assertTrue(rt.step_once(timeout=1.0))
+            self.assertTrue(rt.step_once(timeout=2.0))
+            tc = self.session.state.last_tool_calls[-1]
+            self.assertFalse(tc.error, tc.result)
+            self.assertIn("rt-ok", tc.result)
+
     def test_mcp_schema_strips_dedups_and_shares_budget(self):
         res = self._call("mcp_schema", tools=[" mcp_strict_scan ", "mcp_strict_scan", "mcp_nope"])
         self.assertFalse(res.error, res.result)
@@ -198,11 +259,14 @@ class ProxySurfaceTests(unittest.TestCase):
         # Fallback path agrees on patternProperties and bool/int enum.
         self.assertEqual(mcp._fallback_validate_args(pat_s, {"p": "a", "x_id": 7}), [])
         self.assertTrue(mcp._fallback_validate_args({"properties": {"n": {"enum": [1, 2]}}}, {"n": True}))
-        # Cyclic / malformed schemas never crash or block.
+        # Cyclic, malformed (required as string), and Draft-04 schemas fail open instead of blocking.
         cyclic: dict = {"type": "object"}
         cyclic["self"] = cyclic
         self.assertEqual(mcp._validate_tool_args(cyclic, {"a": 1}), [])
         self.assertEqual(mcp._validate_tool_args({"properties": "bad", "additionalProperties": False}, {"a": 1}), [])
+        self.assertEqual(mcp._validate_tool_args({"type": "object", "required": "path"}, {"path": "/x"}), [])
+        draft4 = {"type": "object", "properties": {"n": {"type": "number", "minimum": 0, "exclusiveMinimum": True}}}
+        self.assertEqual(mcp._validate_tool_args(draft4, {"n": 1}), [])
         # >8 issues truncated with trailer.
         many = {"properties": {f"k{i}": {"type": "string"} for i in range(12)}, "required": [f"k{i}" for i in range(12)]}
         issues = mcp._validate_tool_args(many, {})
@@ -251,6 +315,11 @@ class ProxyDurabilityAndDstTests(unittest.TestCase):
             self.assertEqual(mcp._resolve_schema_mode(None), "proxy")
             self.assertEqual(mcp._resolve_schema_mode({"mcp": {"schema_mode": "native"}}), "native")
             self.assertEqual(mcp._resolve_schema_mode({"mcp": {"schema_mode": "bogus"}}), "proxy")
+        with tempfile.TemporaryDirectory() as d:
+            disk_cfg = Path(d) / "mcp_servers.json"
+            disk_cfg.write_text(json.dumps({"schema_mode": "native", "mcpServers": {}}))
+            with patch.object(mcp, "_default_config_path", lambda: disk_cfg):
+                self.assertEqual(mcp._resolve_schema_mode({}), "native")
         with self.assertRaises(ValueError):
             mcp.mcp_client_feature(include_driver=False, schema_mode="bogus")
 

@@ -81,17 +81,93 @@ class BackgroundPollingTests(unittest.TestCase):
 
     def test_periodic_interval_and_live_set_poll_interval_wake(self):
         reg, loads, polls = self._stub_registry()
-        reg._poll_interval_seconds = 3600.0
+        reg._poll_interval_seconds = 0.05
         reg.begin_polling()
         try:
-            self.assertTrue(_wait_until(lambda: len(polls) == 1))
-            # Live interval update interrupts the 3600s sleep immediately.
-            reg.set_poll_interval(10.0)
-            self.assertTrue(_wait_until(lambda: len(polls) >= 2))
+            self.assertTrue(_wait_until(lambda: len(polls) >= 3))
         finally:
             reg.close_all()
         self.assertEqual(loads[0], True)
         self.assertNotIn(True, loads[1:])
+
+        # Live interval update interrupts a long sleep immediately.
+        reg2, _, polls2 = self._stub_registry()
+        reg2._poll_interval_seconds = 3600.0
+        reg2.begin_polling()
+        try:
+            self.assertTrue(_wait_until(lambda: len(polls2) == 1))
+            reg2.set_poll_interval(10.0)
+            self.assertTrue(_wait_until(lambda: len(polls2) >= 2))
+        finally:
+            reg2.close_all()
+
+    def test_non_immediate_polling_loads_configured_interval_and_no_self_wake(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = Path(d) / "mcp.json"
+            cfg_path.write_text(json.dumps({"mcpServers": {}, "discovery_interval_seconds": 3600}))
+            reg = mcp.MCPClientRegistry()
+            polls: list[int] = []
+            reg._discover_all = lambda: polls.append(1)
+            with patch.object(mcp, "_default_config_path", lambda: cfg_path):
+                # begin_polling(immediate=False) loads config before initial wait.
+                reg.begin_polling(immediate=False)
+                try:
+                    self.assertTrue(_wait_until(lambda: reg._poll_interval_seconds == 3600.0))
+                    time.sleep(0.05)
+                    self.assertEqual(polls, [])
+                finally:
+                    reg.close_all()
+
+            # A disk interval change loaded by the poller on tick 2+ must not self-wake
+            # into an immediate duplicate poll.
+            reg2 = mcp.MCPClientRegistry()
+            polls2: list[int] = []
+            reg2._discover_all = lambda: polls2.append(1)
+            with patch.object(mcp, "_default_config_path", lambda: cfg_path):
+                reg2.begin_polling(immediate=True)
+                try:
+                    self.assertTrue(_wait_until(lambda: len(polls2) == 1))
+                    cfg_path.write_text(json.dumps({"mcpServers": {}, "discovery_interval_seconds": 1800}))
+                    reg2._last_config_check = 0.0
+                    reg2._poll_wake.set()
+                    self.assertTrue(_wait_until(lambda: len(polls2) == 2))
+                    time.sleep(0.08)
+                    self.assertEqual(len(polls2), 2)  # no immediate back-to-back tick 3
+                    self.assertEqual(reg2._poll_interval_seconds, 1800.0)
+                finally:
+                    reg2.close_all()
+
+    def test_discovery_interval_rollback_restores_poller_interval(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "mcp_servers.json"
+            path.write_text(json.dumps({"mcpServers": {}, "discovery_interval_seconds": 15}))
+            with patch.object(mcp, "_default_config_path", lambda: path), patch.object(
+                mcp, "_user_config_dir", lambda: Path(d) / "empty"
+            ):
+                box = mcp._load_config_box()
+                submitted: list[mcp.MCPSyncCatalogRequest] = []
+                rollbacks: list = []
+
+                class _Ctx:
+                    def submit_persist_io(self, req, *, rollback=None, timeout=None):
+                        del req, timeout
+                        if rollback is not None:
+                            rollbacks.append(rollback)
+                        return "op_persist"
+
+                    def submit_io(self, req, *, tag="settings"):
+                        del tag
+                        submitted.append(req)
+                        return "op_sync"
+
+                mcp._set_discovery_interval(box, 3_600_000, _Ctx())
+                self.assertEqual(len(submitted), 1)
+                self.assertEqual(submitted[-1].discovery_interval_seconds, 3600.0)
+                self.assertEqual(len(rollbacks), 1)
+                # Simulate StoreUpdate failure triggering rollback.
+                rollbacks[0]()
+                self.assertEqual(len(submitted), 2)
+                self.assertEqual(submitted[-1].discovery_interval_seconds, 15.0)
 
     def test_unchanged_rediscovery_does_not_emit_catalog_change(self):
         emits: list[dict] = []
