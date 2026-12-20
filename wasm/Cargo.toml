@@ -1,0 +1,10 @@
+[package]
+name = "mcp_client_wasm"
+version = "0.2.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+azo-plugin-sdk = { path = "../../../azo-rs/sdk/azo-plugin-sdk" }

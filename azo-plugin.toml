@@ -1,0 +1,30 @@
+[plugin]
+slug = "azo-plugin-mcp-client"
+name = "azo-plugin-mcp-client"
+version = "0.2.0"
+description = "Userspace MCP client (stdio + Streamable HTTP) with proxy/native tool surface"
+default_policy = "enabled"
+default_modes = ["default"]
+wasm = "mcp_client.wasm"
+config_files = ["mcp_servers.json"]
+
+[plugin.drivers.mcp]
+command = ["./bin/azo-mcp-driver"]
+effects = [
+  "mcp.sync_config",
+  "mcp.update_config",
+  "mcp.init",
+  "mcp.status",
+  "mcp.search",
+  "mcp.call_tool",
+]
+posts = [
+  "mcp.config_updated",
+  "mcp.catalog_updated",
+]
+
+[build]
+wasm_package = "mcp_client_wasm"
+drivers = [
+  { package = "azo-mcp-driver", bin = "azo-mcp-driver", output = "bin/azo-mcp-driver" },
+]

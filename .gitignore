@@ -1,5 +1,3 @@
-__pycache__/
-*.py[cod]
-.pixi/
-pixi.lock
-.DS_Store
+/target/
+/mcp_client.wasm
+/bin/

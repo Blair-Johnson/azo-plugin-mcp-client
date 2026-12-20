@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "wasm",
+    "driver",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
